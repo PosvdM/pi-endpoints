@@ -41,6 +41,8 @@ export interface ServiceConfig {
 	latestPerFamily?: boolean;
 	/** 启用的模型 id。 */
 	enabled: string[];
+	/** 已添加的图像模型 id，由用户手动填写，注册成 pi 的图像模型。没有时不写这个字段。 */
+	images?: string[];
 	overrides: Record<string, ModelOverride>;
 }
 

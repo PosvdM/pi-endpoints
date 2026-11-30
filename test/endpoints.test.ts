@@ -520,3 +520,113 @@ describe("models.dev", () => {
 		expect(providers.has("cpa")).toBe(false);
 	});
 });
+
+describe("图像模型", () => {
+	const imageIds = (name: string, providers: ReturnType<typeof fakePi>["providers"]) =>
+		(providers.get(name)?.models ?? []).filter((model) => model.type === "image").map((model) => model.id);
+
+	it("只有图像模型的服务也注册，模型排在对话模型后面，带图像协议和实现", () => {
+		const { pi, providers } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.saveService({ name: "relay", baseUrl: "https://relay.test/v1", headers: { "X-Price": "$5" }, enabled: [], overrides: {} });
+		endpoints.setKey("relay", "sk-1");
+		expect(providers.has("relay")).toBe(false);
+
+		endpoints.setImageModel("relay", " codex/gpt-image-2 ", true);
+		const config = providers.get("relay");
+		expect(config?.models).toEqual([
+			{
+				type: "image",
+				id: "codex/gpt-image-2",
+				name: "codex/gpt-image-2",
+				api: "pi-endpoints-images",
+				baseUrl: "https://relay.test/v1",
+				headers: { "X-Price": "$$5" },
+				input: ["text", "image"],
+				output: ["image"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		]);
+		expect(typeof config?.images?.["pi-endpoints-images"]?.generateImages).toBe("function");
+
+		endpoints.setEnabled("relay", "model-x", true);
+		expect(providers.get("relay")?.models?.map((model) => [model.type ?? "chat", model.id])).toEqual([
+			["chat", "model-x"],
+			["image", "codex/gpt-image-2"],
+		]);
+
+		endpoints.setEnabled("relay", "model-x", false);
+		endpoints.setImageModel("relay", "codex/gpt-image-2", false);
+		expect(providers.has("relay")).toBe(false);
+		expect(JSON.parse(readFileSync(join(temp.dir, "endpoints.json"), "utf8")).services[0]).not.toHaveProperty("images");
+	});
+
+	it("重复添加不重复记录，空 ID 报错，停用服务或没有密钥时不注册", () => {
+		const { pi, providers } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.saveService({ name: "relay", baseUrl: "https://relay.test", enabled: [], overrides: {} });
+		endpoints.setImageModel("relay", "img", true);
+		expect(providers.has("relay")).toBe(false);
+		endpoints.setKey("relay", "sk-1");
+		endpoints.setImageModel("relay", "img", true);
+		expect(endpoints.service("relay")?.images).toEqual(["img"]);
+		expect(() => endpoints.setImageModel("relay", "  ", true)).toThrow("图像模型的 ID 不能为空");
+		expect(() => endpoints.setImageModel("nope", "img", true)).toThrow("没有名为 nope 的服务");
+
+		endpoints.setServiceDisabled("relay", true);
+		expect(providers.has("relay")).toBe(false);
+		endpoints.setServiceDisabled("relay", false);
+		expect(imageIds("relay", providers)).toEqual(["img"]);
+	});
+
+	it("refreshModels 返回的列表带上图像模型", async () => {
+		catalogResponse();
+		const { pi, providers } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.saveService({ name: "cpa", baseUrl: "https://cpa.test", enabled: ["model-x"], overrides: {} });
+		endpoints.setKey("cpa", "sk-1");
+		endpoints.setImageModel("cpa", "img", true);
+		const refresh = providers.get("cpa")?.refreshModels;
+		const offline = await refresh?.({ allowNetwork: false, signal: new AbortController().signal } as never);
+		expect(offline?.map((model) => model.id)).toEqual(["model-x", "img"]);
+		const online = await refresh?.({ allowNetwork: true, signal: new AbortController().signal } as never);
+		expect(online?.map((model) => [model.type ?? "chat", model.id])).toEqual([
+			["chat", "model-x"],
+			["image", "img"],
+		]);
+	});
+
+	it("编辑服务设置时保留图像模型，改名时跟着服务走", () => {
+		const { pi, providers } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.saveService({ name: "a", baseUrl: "https://a.test", enabled: [], overrides: {} });
+		endpoints.setKey("a", "sk-1");
+		endpoints.setImageModel("a", "img", true);
+		endpoints.saveService({ name: "a", displayName: "A", baseUrl: "https://a.test" } as never, "a");
+		expect(endpoints.service("a")?.images).toEqual(["img"]);
+		endpoints.saveService({ name: "b", baseUrl: "https://a.test" } as never, "a");
+		expect(endpoints.service("b")?.images).toEqual(["img"]);
+		expect(providers.has("a")).toBe(false);
+		expect(imageIds("b", providers)).toEqual(["img"]);
+	});
+
+	it("手工写坏的 images 不注册，并记录原因", () => {
+		const cases: [unknown, string][] = [
+			["img", "图像模型要写成字符串数组"],
+			[["img", ""], "图像模型的 ID 要是非空字符串"],
+			[["img", 1], "图像模型的 ID 要是非空字符串"],
+			[["img", "img"], "图像模型 img 重复了"],
+		];
+		writeFileSync(
+			join(temp.dir, "endpoints.json"),
+			JSON.stringify({ services: cases.map(([images], index) => ({ name: `s${index}`, baseUrl: "https://x.test", enabled: ["m"], images })) }),
+		);
+		writeFileSync(join(temp.dir, "endpoints-auth.json"), JSON.stringify(Object.fromEntries(cases.map((_, index) => [`s${index}`, { apiKey: "k" }]))));
+		const { pi, providers } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.registerAll();
+		expect(providers.size).toBe(0);
+		expect(endpoints.status().map((status) => status.error)).toEqual(cases.map(([, error]) => error));
+	});
+
+});

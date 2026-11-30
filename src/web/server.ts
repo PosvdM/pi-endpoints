@@ -264,6 +264,9 @@ async function action(endpoints: Endpoints, name: string, body: Record<string, u
 		case "setEnabled":
 			endpoints.setEnabled(str(body.name, "name"), str(body.id, "id"), body.enabled === true);
 			return undefined;
+		case "setImageModel":
+			endpoints.setImageModel(str(body.name, "name"), str(body.id, "id"), body.enabled === true);
+			return undefined;
 		case "setOverride":
 			endpoints.setOverride(str(body.name, "name"), str(body.id, "id"), body.override as ModelOverride | undefined);
 			return undefined;
@@ -354,6 +357,7 @@ function state(endpoints: Endpoints) {
 				apiKeyEnv: service.apiKeyEnv ?? "",
 				headers: service.headers ?? {},
 				latestPerFamily: service.latestPerFamily === true,
+				images: service.images ?? [],
 				// 开关关着时，打开开关会发生的替换，只用于提示。
 				updates: endpoints.updates(service.name),
 				status: statuses.get(service.name),

@@ -1371,6 +1371,52 @@ describe("改名后的密钥草稿", () => {
 	});
 });
 
+describe("图像模型", () => {
+	it("列出已添加的图像模型，添加后清空输入框，删除按钮删掉对应的模型", async () => {
+		const server = fakeServer(state([service("relay", [model("gpt-6-sol")], { images: ["codex/gpt-image-2"] })]));
+		await open(server);
+		const section = () => $(".image-models") as HTMLElement;
+		expect(section().querySelector("h3")?.textContent).toBe("图像模型");
+		expect([...section().querySelectorAll(".image-list li .mono")].map((item) => item.textContent)).toEqual(["codex/gpt-image-2"]);
+		// 图像模型不进模型表。
+		expect(rowIds()).toEqual(["gpt-6-sol"]);
+
+		const input = section().querySelector(".image-add input") as HTMLInputElement;
+		const button = section().querySelector(".image-add button") as HTMLButtonElement;
+		expect(button.disabled).toBe(true);
+		server.handlers.setImageModel = (body) => state([service("relay", [model("gpt-6-sol")], { images: ["codex/gpt-image-2", body?.id] })]);
+		await type(input, "  agy-cli/gemini-3.1-flash-image ");
+		button.click();
+		await settle();
+		expect(server.posts().at(-1)).toEqual({ path: "setImageModel", body: { name: "relay", id: "agy-cli/gemini-3.1-flash-image", enabled: true } });
+		expect(input.value).toBe("");
+		expect([...section().querySelectorAll(".image-list li .mono")].map((item) => item.textContent)).toEqual(["codex/gpt-image-2", "agy-cli/gemini-3.1-flash-image"]);
+
+		server.handlers.setImageModel = () => state([service("relay", [model("gpt-6-sol")], { images: ["agy-cli/gemini-3.1-flash-image"] })]);
+		(section().querySelector(".image-list li button") as HTMLButtonElement).click();
+		await settle();
+		expect(server.posts().at(-1)).toEqual({ path: "setImageModel", body: { name: "relay", id: "codex/gpt-image-2", enabled: false } });
+		expect([...section().querySelectorAll(".image-list li .mono")].map((item) => item.textContent)).toEqual(["agy-cli/gemini-3.1-flash-image"]);
+	});
+
+	it("添加失败时保留输入框的内容，切到别的服务后不带过去", async () => {
+		const server = fakeServer(state([service("a", []), service("b", [])]));
+		await open(server);
+		expect(byText(".image-models .hint", "还没有添加图像模型")).toBeTruthy();
+		server.handlers.setImageModel = () => ({ status: 400, error: "没有名为 a 的服务" });
+		const input = () => $(".image-add input") as HTMLInputElement;
+		await type(input(), "img");
+		(byText(".image-add button", "添加") as HTMLButtonElement).click();
+		await settle();
+		expect(input().value).toBe("img");
+		expect($(".banner.err")?.textContent).toContain("没有名为 a 的服务");
+
+		byText(".svc .name", "b")?.click();
+		await settle();
+		expect(input().value).toBe("");
+	});
+});
+
 describe("纯函数", () => {
 	it("parseCount 接受千位分隔和 K、M 后缀，拒绝认不出的写法", () => {
 		expect(parseCount("1,000,000", "x")).toBe(1000000);
