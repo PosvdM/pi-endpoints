@@ -61,31 +61,21 @@ function requestBody(id: string, context: ImagesContext, options?: Options): Rec
 	// 宽×高放进 size；1K、2K 这类写法放进 Magpie 请求体的 resolution。
 	if (size && PIXEL_SIZE.test(size)) body.size = size.toLowerCase();
 	else if (size) body.resolution = size;
-	const ratio = options?.aspectRatio === undefined ? undefined : parseRatio(options.aspectRatio);
-	if (body.size === undefined && ratio) {
-		// Magpie 收到像素尺寸时会丢掉 resolution，比例写在 size 里才能和它并存。
-		// 没有 resolution 时换算成像素尺寸，OpenAI 的图像接口只认这种写法。
-		body.size = body.resolution === undefined ? nearestSize(ratio.value) : ratio.text;
+	// 比例一律换算成像素尺寸。比例写在 size 里虽然能和 Magpie 的 resolution 并存，但 Magpie 会把它原样发给
+	// gpt-image-1 这类只认像素尺寸的上游，请求会失败；代价是 Magpie 收到像素尺寸时不采用 resolution。
+	if (body.size === undefined && options?.aspectRatio) {
+		const nearest = sizeForAspectRatio(options.aspectRatio);
+		if (nearest) body.size = nearest;
 	}
 	return body;
 }
 
 /** 把 `16:9` 这类比例换算成最接近的支持尺寸，按比例的对数差比较；认不出时返回 undefined。 */
 export function sizeForAspectRatio(aspectRatio: string): string | undefined {
-	const ratio = parseRatio(aspectRatio);
-	return ratio && nearestSize(ratio.value);
-}
-
-/** 解析 `16:9` 这类比例，返回比值和规范写法 `宽:高`；认不出或不是正数时返回 undefined。 */
-function parseRatio(aspectRatio: string): { value: number; text: string } | undefined {
 	const match = /^\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*$/i.exec(aspectRatio);
 	if (!match) return undefined;
-	const value = Number(match[1]) / Number(match[2]);
-	if (!Number.isFinite(value) || value <= 0) return undefined;
-	return { value, text: `${match[1]}:${match[2]}` };
-}
-
-function nearestSize(ratio: number): string {
+	const ratio = Number(match[1]) / Number(match[2]);
+	if (!Number.isFinite(ratio) || ratio <= 0) return undefined;
 	const distance = (value: number) => Math.abs(Math.log(ratio / value));
 	return SIZES.reduce((best, item) => (distance(item.ratio) < distance(best.ratio) ? item : best)).size;
 }
@@ -118,11 +108,12 @@ function parseJson(text: string): unknown {
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** 响应里的错误原因：字符串 `error` 或 `error.message`，空字符串按没有处理。 */
 function errorMessageOf(data: unknown): string | undefined {
 	if (!isRecord(data)) return undefined;
 	const error = data.error;
-	if (typeof error === "string") return error;
-	return isRecord(error) && typeof error.message === "string" ? error.message : undefined;
+	const message = typeof error === "string" ? error : isRecord(error) && typeof error.message === "string" ? error.message : undefined;
+	return message?.trim() || undefined;
 }
 
 /** `data[].b64_json` 转成图片块，`data[].url` 转成文字块；顶层有 `text` 时放在最前面。 */

@@ -69,13 +69,14 @@ if (result.stopReason !== "stop") console.log(result.errorMessage);
 for (const block of result.output) block.type === "image" ? image(block) : console.log(block.text);
 ```
 
-请求发到服务的 `/v1/images/generations`，密钥和服务的请求头与对话模型相同。`input` 里的文字块合并成提示词，图片块作为参考图。`size` 写成 `1024x1536` 这样的宽×高时按尺寸发送，写成 `2K` 这类写法时按分辨率发送；`aspectRatio` 换算成 `1024x1024`、`1024x1536`、`1536x1024` 中最接近的一个；`size` 写的是分辨率时，比例原样发送，由服务端按这个分辨率和比例出图；`size` 已经给了宽×高时不用 `aspectRatio`。
+请求发到服务的 `/v1/images/generations`，密钥和服务的请求头与对话模型相同。`input` 里的文字块合并成提示词，图片块作为参考图。`size` 写成 `1024x1536` 这样的宽×高时按尺寸发送，写成 `2K` 这类写法时按分辨率发送；`aspectRatio` 换算成 `1024x1024`、`1024x1536`、`1536x1024` 中最接近的一个，`size` 已经给了宽×高时不用它。
 
 限制：
 
 - 模型 ID 要手动添加。服务的模型目录一般不列出图像模型，例如 Magpie 的 `/v1/models` 不列出，可用的图像模型要在 Magpie 的设置里查看。
 - 参考图以 data URL 放在请求体的 `images` 字段里，这是 Magpie 的扩展字段。OpenAI 的标准接口用 `/v1/images/edits` 接收参考图，其他中转站可能忽略或拒绝这个字段。
 - 尺寸和分辨率由服务端和模型决定是否采用，GPT Image 不一定照做。
+- 同时给出分辨率（如 `size: "2K"`）和 `aspectRatio` 时，Magpie 按换算出的尺寸出图，分辨率不生效。
 - Magpie 通过 ChatGPT 账号出图时，实际使用的模型由 ChatGPT 后端决定，填写哪个 GPT Image 模型名结果都一样。
 - `aspectRatio` 和 `size` 需要 pi 1.5 或更高版本，更早的版本不把这两个参数交给插件。
 - 图像模型不能设为 pi 默认模型，管理页也不提供测试出图的按钮。

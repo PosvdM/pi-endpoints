@@ -953,6 +953,8 @@ const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
  * 和密钥一起放进 `generateImages()` 的 `options`；请求头同样会被当作 $ENV 和 !命令 解释，所以也要转义。
  */
 function imageModels(service: ServiceConfig) {
+	// refreshModels 用内存里的配置生成列表，可能读到手工写坏、还没注销的配置，写坏时不发布图像模型。
+	if (imagesProblem(service.images)) return [];
 	return imageIds(service).map((id) => ({
 		type: "image" as const,
 		id,

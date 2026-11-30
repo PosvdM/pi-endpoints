@@ -633,6 +633,22 @@ describe("图像模型", () => {
 		expect(() => endpoints.setImageModel("s1", "other", true)).toThrow("图像模型的 ID 要是非空字符串");
 	});
 
+	it("已注册的服务在磁盘上写坏 images 后，refreshModels 不发布图像模型", async () => {
+		const { pi, providers } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.saveService({ name: "relay", baseUrl: "https://relay.test", enabled: ["m"], overrides: {} });
+		endpoints.setKey("relay", "sk-1");
+		endpoints.setImageModel("relay", "img", true);
+		const refresh = providers.get("relay")?.refreshModels;
+		const config = JSON.parse(readFileSync(join(temp.dir, "endpoints.json"), "utf8"));
+		config.services[0].images = ["img", " bad "];
+		writeFileSync(join(temp.dir, "endpoints.json"), JSON.stringify(config));
+		// 修改操作先读进坏配置再报错，注册还没更新。
+		expect(() => endpoints.setImageModel("relay", "other", true)).toThrow("首尾有空格");
+		const models = await refresh?.({ allowNetwork: false, signal: new AbortController().signal } as never);
+		expect(models?.map((model) => model.id)).toEqual(["m"]);
+	});
+
 	it("重复添加不改变顺序", () => {
 		const { pi } = fakePi();
 		const endpoints = new Endpoints(pi);

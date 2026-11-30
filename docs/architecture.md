@@ -62,7 +62,7 @@
 
 - 请求 `POST {baseUrl}/images/generations`，请求头是 `content-type: application/json`、有密钥时的 `authorization: Bearer <apiKey>`，再合并 `options.headers`（不分大小写覆盖，值为 `null` 时去掉同名请求头）。用 `options.fetch`（没有时用全局 `fetch`），支持 `onPayload` 替换请求体和 `onResponse`。
 - 请求体：`model`、`prompt`（`context.input` 里的文字块用换行连起来）、`response_format: "b64_json"`；有图片块时加 `images`，每项是 `data:<mimeType>;base64,<data>`。`images` 是 Magpie 的扩展字段，OpenAI 标准用的是 `/v1/images/edits`。
-- 尺寸：`options.size` 是 `宽x高` 时放进 `size`，是 `1K`、`2K` 这类时放进 `resolution`（Magpie 的请求体有这个字段）。`options.aspectRatio` 只在 `size` 没有给出宽×高时使用，认不出时不发送：没有 `resolution` 时由 `sizeForAspectRatio()` 按比例的对数差换算成最接近的 `1024x1024`、`1024x1536` 或 `1536x1024`，OpenAI 的图像接口只认像素尺寸；有 `resolution` 时把比例写成 `宽:高` 放进 `size`，因为 Magpie 收到像素尺寸时会丢掉 `resolution`，比例写在 `size` 里才能和它并存。pi 1.5 起 `ImagesOptions` 才有这两个字段，插件按可选字段读取。
+- 尺寸：`options.size` 是 `宽x高` 时放进 `size`，是 `1K`、`2K` 这类时放进 `resolution`（Magpie 的请求体有这个字段）。`options.aspectRatio` 由 `sizeForAspectRatio()` 按比例的对数差换算成最接近的 `1024x1024`、`1024x1536` 或 `1536x1024`，只在 `size` 没有给出宽×高时使用，认不出时不发送。Magpie 收到像素尺寸时不采用 `resolution`，所以同时给出分辨率和比例时分辨率不生效。比例不原样放进 `size`：那样虽然能和 `resolution` 并存，但 Magpie 会把比例原样发给 gpt-image-1、DALL·E 这类只认像素尺寸的上游，请求会失败。pi 1.5 起 `ImagesOptions` 才有这两个字段，插件按可选字段读取。
 - 返回：顶层的 `text` 转成文字块放在最前面；`data[].b64_json` 转成图片块，类型取 `mime_type`，没有时用 `image/png`；`data[].url` 转成文字块；`usage` 的 `input_tokens`、`output_tokens`、`total_tokens` 转成 pi 的 `usage`，花费为 0。
 - 出错时不抛出，返回 `stopReason: "error"`（signal 已中止时为 `"aborted"`）和 `errorMessage`。HTTP 错误写成“服务端返回 HTTP <状态码>：<原因>”，原因取响应里的 `error.message`（或字符串 `error`），没有时取响应原文的前 500 个字符。响应里既没有图片也没有文字时按错误处理，响应带 `error` 时用它作为原因（有的中转站出错时也回 200）。网络错误带上 `cause` 里的具体原因。
 
@@ -109,7 +109,7 @@ pi 的 Anthropic 实现按模型能力和请求内容生成 beta 列表（如 `m
 - `overrides` 的字段见 `src/config.ts` 的 `ModelOverride`，保存前由 `validateOverride()` 校验。`thinkingLevels` 是 pi 的档位名列表，空数组表示不支持调节思考；列表里的 `off` 和 `none` 都表示可以关闭思考，转换时统一写成 `none`。也可以直接写 `thinkingLevelMap`，它优先于 `thinkingLevels`。
 - `disabled: true` 表示停用整个服务，不注册到 pi，其余字段照常保存。服务启用时不写这个字段。编辑服务设置时沿用原值，只有 `setServiceDisabled()` 修改它。
 - `latestPerFamily: true` 表示开启[每系最新](#每系最新)。没开启时不写这个字段。新建服务时按 `saveService` 收到的值保存（不传时关闭）；编辑服务设置时沿用原值，之后只有 `setLatestPerFamily()` 修改它。
-- `images` 是已添加的[图像模型](#图像模型) ID，和 `enabled` 分开。没有时不写这个字段，删到一个不剩时去掉。只有 `setImageModel()` 修改它，编辑服务设置和改名时沿用原值。`normalizeService()` 原样保留这个字段交给校验，所以内存里可能是手工写坏的值：读取一律经过 `imageIds()`（只取字符串项），`setImageModel()` 写坏时拒绝修改。
+- `images` 是已添加的[图像模型](#图像模型) ID，和 `enabled` 分开。没有时不写这个字段，删到一个不剩时去掉。只有 `setImageModel()` 修改它，编辑服务设置和改名时沿用原值。`normalizeService()` 原样保留这个字段交给校验，所以内存里可能是手工写坏的值：读取一律经过 `imageIds()`（只取字符串项）；写坏时 `setImageModel()` 拒绝修改，`imageModels()` 不生成图像模型，`refreshModels` 也就不会把坏的 ID 发布给 pi。
 - 服务配置由 `serviceProblem()` 校验：服务名、`http(s)` 地址、`defaultApi` 属于 `SUPPORTED_APIS`、`apiKeyEnv` 是合法的环境变量名、`images` 是不重复、首尾没有空格的非空字符串数组、请求头的值都是字符串。手工写坏的服务不注册，原因显示在状态里。
 
 `endpoints-auth.json` 的格式是 `{ "<服务名>": { "apiKey": "..." } }`。在 macOS 和 Linux 上写入时把权限设为 600。

@@ -74,7 +74,7 @@ describe("generateImages 的请求", () => {
 		expect(sent[0].headers.has("authorization")).toBe(false);
 	});
 
-	it("宽×高放进 size，1K 这类放进 resolution；aspectRatio 只在 size 没给宽×高时使用，有 resolution 时原样放进 size", async () => {
+	it("宽×高放进 size，1K 这类放进 resolution；aspectRatio 只在 size 没给宽×高时换算", async () => {
 		const { fetch, sent } = fakeFetch(ok({ data: [{ b64_json: "AAA" }] }));
 		await generateImages(model, text("x"), { fetch, size: "1536X1024", aspectRatio: "9:16" } as never);
 		await generateImages(model, text("x"), { fetch, size: "2K", aspectRatio: "16:9" } as never);
@@ -82,7 +82,7 @@ describe("generateImages 的请求", () => {
 		await generateImages(model, text("x"), { fetch, aspectRatio: "方形" } as never);
 		expect(sent.map(({ body }) => [body.size, body.resolution])).toEqual([
 			["1536x1024", undefined],
-			["16:9", "2K"],
+			["1536x1024", "2K"],
 			["1024x1536", undefined],
 			[undefined, undefined],
 		]);
@@ -157,6 +157,8 @@ describe("generateImages 的返回", () => {
 		const { fetch } = fakeFetch(ok({ error: { message: "quota exceeded" } }));
 		const result = await generateImages(model, text("x"), { fetch });
 		expect(result).toMatchObject({ stopReason: "error", errorMessage: "quota exceeded" });
+		const empty = await generateImages(model, text("x"), { fetch: fakeFetch(ok({ error: { message: "" } })).fetch });
+		expect(empty.errorMessage).toBe("服务端没有返回图片");
 	});
 
 	it("中止时 stopReason 为 aborted", async () => {
