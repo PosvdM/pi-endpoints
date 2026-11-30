@@ -27,6 +27,7 @@ import {
 } from "./config.ts";
 import { replaceModels } from "./defaults.ts";
 import { type LatestResult, mayReplace, pickLatest, type Replacement } from "./family.ts";
+import { generateImages, IMAGE_API } from "./images.ts";
 import { hasModelsDevData, loadModelsDev, updateModelsDev } from "./modelsdev.ts";
 import {
 	isChatModel,
@@ -191,7 +192,8 @@ export class Endpoints {
 		const resolved = service && !problem && !service.disabled ? resolveKey(service, this.auth) : undefined;
 		const models = service && resolved ? this.enabledModels(service) : [];
 		// 没有密钥时 pi 也能注册，但会让用户去 /login 输入密钥，和本插件的密钥管理冲突，所以不注册。
-		if (!service || !resolved || models.length === 0) {
+		// 对话模型和图像模型都没有时也不注册。
+		if (!service || !resolved || (models.length === 0 && imageIds(service).length === 0)) {
 			this.unregister(name);
 			return;
 		}
@@ -205,7 +207,8 @@ export class Endpoints {
 			// 会话、压缩和摘要请求都经过这里，插件事件 before_provider_request 覆盖不到后两者。
 			streamSimple: (model, context, options) =>
 				streamSimpleAnthropic(model as Model<"anthropic-messages">, context, withBetas(options, this.betas.get(name)?.get(model.id) ?? [])),
-			models: models.map(toPiModel),
+			models: [...models.map(toPiModel), ...imageModels(service)],
+			images: { [IMAGE_API]: { generateImages } },
 			// 交互模式和 RPC 模式启动后、打开 /model 时，pi 会调用它刷新目录。
 			// 重新注册时 pi 会以 allowNetwork: false 再调用一次，这时不刷新，也就不会再触发 models.dev 更新和“每系最新”。
 			refreshModels: async (context) => {
@@ -219,8 +222,9 @@ export class Endpoints {
 					await this.migrateOnDisk(name);
 					this.noticeUpdates(name);
 				}
+				// 返回的列表整个替换已注册的模型，图像模型也要带上。
 				const current = this.service(name);
-				return current ? this.piModels(name, this.enabledModels(current)) : [];
+				return current ? [...this.piModels(name, this.enabledModels(current)), ...imageModels(current)] : [];
 			},
 		}));
 		// 注册成功后才更新记录和 beta；失败时 pi 里还是上一次的注册。
@@ -579,6 +583,8 @@ export class Endpoints {
 			service.disabled = existing.disabled;
 			service.latestPerFamily = existing.latestPerFamily;
 			service.enabled = input.enabled ?? existing.enabled;
+			// 图像模型只由 setImageModel() 修改，改名时跟着服务走。
+			service.images = existing.images;
 			// 传了 overrides 时用 normalizeService() 整理过的（没有原型），没传时沿用原来的。
 			if (input.overrides == null) service.overrides = existing.overrides;
 			this.config.services[this.config.services.indexOf(existing)] = service;
@@ -709,6 +715,24 @@ export class Endpoints {
 		saveConfig(this.config);
 		// 停用了旧版，用户已经处理过它的新版提醒。
 		if (!enabled) forgetNotified(name, [id]);
+		this.registerAll();
+	}
+
+	/**
+	 * 添加或删除一个图像模型。id 去掉首尾空格，重复添加不报错、不改顺序；列表空了就从配置里去掉这个字段。
+	 * 手工写坏的 `images` 先报错，免得把坏的项一起写回去。
+	 */
+	setImageModel(name: string, id: string, enabled: boolean): void {
+		this.beginChange();
+		const service = this.requireService(name);
+		const problem = imagesProblem(service.images);
+		if (problem) throw new Error(problem);
+		const trimmed = id.trim();
+		if (enabled && !trimmed) throw new Error("图像模型的 ID 不能为空");
+		const current = service.images ?? [];
+		const list = !enabled ? current.filter((item) => item !== trimmed) : current.includes(trimmed) ? current : [...current, trimmed];
+		service.images = list.length ? list : undefined;
+		saveConfig(this.config);
 		this.registerAll();
 	}
 
@@ -846,7 +870,25 @@ function serviceProblem(service: ServiceConfig): string | undefined {
 	if (service.apiKeyEnv && !ENV_NAME_PATTERN.test(service.apiKeyEnv)) {
 		return `环境变量名 ${service.apiKeyEnv} 不合规，只写名字，不要带 $`;
 	}
-	return headersProblem(service.headers);
+	return imagesProblem(service.images) ?? headersProblem(service.headers);
+}
+
+/** 服务里合法的图像模型 ID。手工写坏的 `images` 由 `serviceProblem()` 报错，这里只保证读取时不出错。 */
+export function imageIds(service: ServiceConfig): string[] {
+	return Array.isArray(service.images) ? service.images.filter((id): id is string => typeof id === "string") : [];
+}
+
+function imagesProblem(images: unknown): string | undefined {
+	if (images === undefined) return undefined;
+	if (!Array.isArray(images)) return "图像模型要写成字符串数组";
+	const seen = new Set<string>();
+	for (const id of images) {
+		if (typeof id !== "string" || !id.trim()) return "图像模型的 ID 要是非空字符串";
+		if (id.trim() !== id) return `图像模型 ${JSON.stringify(id)} 的首尾有空格`;
+		if (seen.has(id)) return `图像模型 ${id} 重复了`;
+		seen.add(id);
+	}
+	return undefined;
 }
 
 function headersProblem(headers: unknown): string | undefined {
@@ -896,10 +938,34 @@ export function validateOverride(override: ModelOverride): void {
 /** 交给 pi 的请求头值也会被当作 $ENV 和 !命令 解释，这里转义成字面值。 */
 function toPiModel(model: ResolvedModel) {
 	const config = toProviderModel(model);
-	if (config.headers) {
-		config.headers = Object.fromEntries(Object.entries(config.headers).map(([key, value]) => [key, escapeConfigValue(value)]));
-	}
+	config.headers = escapeHeaders(config.headers);
 	return config;
+}
+
+function escapeHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+	return headers && Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, escapeConfigValue(value)]));
+}
+
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+/**
+ * 服务里已添加的图像模型。pi 组装模型时把模型的 `headers` 清空，请求时再按类型和 id 找到这里的请求头，
+ * 和密钥一起放进 `generateImages()` 的 `options`；请求头同样会被当作 $ENV 和 !命令 解释，所以也要转义。
+ */
+function imageModels(service: ServiceConfig) {
+	// refreshModels 用内存里的配置生成列表，可能读到手工写坏、还没注销的配置，写坏时不发布图像模型。
+	if (imagesProblem(service.images)) return [];
+	return imageIds(service).map((id) => ({
+		type: "image" as const,
+		id,
+		name: id,
+		api: IMAGE_API,
+		baseUrl: `${service.baseUrl}/v1`,
+		headers: escapeHeaders(service.headers),
+		input: ["text", "image"] as ("text" | "image")[],
+		output: ["image"] as ("text" | "image")[],
+		cost: { ...ZERO_COST },
+	}));
 }
 
 export function describeError(error: unknown): string {

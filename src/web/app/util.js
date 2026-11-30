@@ -16,7 +16,7 @@
  * 状态里的服务，字段见 server.ts 的 state()。
  * @typedef {{
  *   name: string; displayName: string; baseUrl: string; defaultApi: string; apiKeyEnv: string; headers: Record<string, string>;
- *   latestPerFamily: boolean; updates?: { from: string; to: string }[];
+ *   latestPerFamily: boolean; updates?: { from: string; to: string }[]; images?: string[];
  *   status?: { registered?: boolean; disabled?: boolean; error?: string; syncError?: string; keySource?: "file" | "env" };
  *   catalog?: { fetchedAt: number; size: number };
  *   models: Model[];
