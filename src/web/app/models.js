@@ -144,7 +144,10 @@ function ImageModels({ store, service }) {
 		event.preventDefault();
 		const id = value.trim();
 		if (!id) return;
-		if (await store.act("setImageModel", { name: service.name, id, enabled: true }, { okText: "已添加图像模型" })) setValue("");
+		// 请求排队期间输入框可能已经换成下一个 ID，这时不清空。
+		if (await store.act("setImageModel", { name: service.name, id, enabled: true }, { okText: "已添加图像模型" })) {
+			setValue((current) => (current.trim() === id ? "" : current));
+		}
 	};
 	/** @param {string} id */
 	const remove = (id) => store.act("setImageModel", { name: service.name, id, enabled: false }, { okText: "已删除图像模型" });

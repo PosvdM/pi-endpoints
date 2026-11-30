@@ -9,7 +9,7 @@ import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { withBetas } from "../betas.ts";
 import { clearDefaultModel, readDefaultModel, writeDefaultModel } from "../defaults.ts";
 import type { ModelOverride, ServiceConfig } from "../config.ts";
-import { describeError, type Endpoints, typeLabel } from "../endpoints.ts";
+import { describeError, type Endpoints, imageIds, typeLabel } from "../endpoints.ts";
 import { modelsDevStatus } from "../modelsdev.ts";
 import { isChatModel, type ResolvedModel, SUPPORTED_APIS, supportedLevels, toProviderModel } from "../resolve.ts";
 import { checkUpdate, VERSION } from "../version.ts";
@@ -265,7 +265,9 @@ async function action(endpoints: Endpoints, name: string, body: Record<string, u
 			endpoints.setEnabled(str(body.name, "name"), str(body.id, "id"), body.enabled === true);
 			return undefined;
 		case "setImageModel":
-			endpoints.setImageModel(str(body.name, "name"), str(body.id, "id"), body.enabled === true);
+			// 不把缺少或写错的 enabled 当成删除。
+			if (typeof body.enabled !== "boolean") throw new HttpError(400, "enabled 必须是布尔值");
+			endpoints.setImageModel(str(body.name, "name"), str(body.id, "id"), body.enabled);
 			return undefined;
 		case "setOverride":
 			endpoints.setOverride(str(body.name, "name"), str(body.id, "id"), body.override as ModelOverride | undefined);
@@ -357,7 +359,8 @@ function state(endpoints: Endpoints) {
 				apiKeyEnv: service.apiKeyEnv ?? "",
 				headers: service.headers ?? {},
 				latestPerFamily: service.latestPerFamily === true,
-				images: service.images ?? [],
+				// 手工写坏的 images 只取字符串项，原因显示在服务的错误里。
+				images: imageIds(service),
 				// 开关关着时，打开开关会发生的替换，只用于提示。
 				updates: endpoints.updates(service.name),
 				status: statuses.get(service.name),

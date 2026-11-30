@@ -41,12 +41,13 @@ export async function generateImages(model: ImageModel<ImageApi>, context: Image
 			throw new Error(`服务端返回 HTTP ${response.status}${detail ? `：${detail}` : ""}`);
 		}
 		result.output = outputOf(data);
-		if (!result.output.length) throw new Error("服务端没有返回图片");
+		// 有的中转站出错时也回 200，原因在 error 里。
+		if (!result.output.length) throw new Error(errorMessageOf(data) ?? "服务端没有返回图片");
 		const usage = usageOf(data);
 		if (usage) result.usage = usage;
 	} catch (error) {
 		result.stopReason = options?.signal?.aborted ? "aborted" : "error";
-		result.errorMessage = error instanceof Error ? error.message : String(error);
+		result.errorMessage = describe(error);
 	}
 	return result;
 }
@@ -60,21 +61,40 @@ function requestBody(id: string, context: ImagesContext, options?: Options): Rec
 	// 宽×高放进 size；1K、2K 这类写法放进 Magpie 请求体的 resolution。
 	if (size && PIXEL_SIZE.test(size)) body.size = size.toLowerCase();
 	else if (size) body.resolution = size;
-	if (body.size === undefined && options?.aspectRatio) {
-		const nearest = sizeForAspectRatio(options.aspectRatio);
-		if (nearest) body.size = nearest;
+	const ratio = options?.aspectRatio === undefined ? undefined : parseRatio(options.aspectRatio);
+	if (body.size === undefined && ratio) {
+		// Magpie 收到像素尺寸时会丢掉 resolution，比例写在 size 里才能和它并存。
+		// 没有 resolution 时换算成像素尺寸，OpenAI 的图像接口只认这种写法。
+		body.size = body.resolution === undefined ? nearestSize(ratio.value) : ratio.text;
 	}
 	return body;
 }
 
 /** 把 `16:9` 这类比例换算成最接近的支持尺寸，按比例的对数差比较；认不出时返回 undefined。 */
 export function sizeForAspectRatio(aspectRatio: string): string | undefined {
+	const ratio = parseRatio(aspectRatio);
+	return ratio && nearestSize(ratio.value);
+}
+
+/** 解析 `16:9` 这类比例，返回比值和规范写法 `宽:高`；认不出或不是正数时返回 undefined。 */
+function parseRatio(aspectRatio: string): { value: number; text: string } | undefined {
 	const match = /^\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*$/i.exec(aspectRatio);
 	if (!match) return undefined;
-	const ratio = Number(match[1]) / Number(match[2]);
-	if (!Number.isFinite(ratio) || ratio <= 0) return undefined;
+	const value = Number(match[1]) / Number(match[2]);
+	if (!Number.isFinite(value) || value <= 0) return undefined;
+	return { value, text: `${match[1]}:${match[2]}` };
+}
+
+function nearestSize(ratio: number): string {
 	const distance = (value: number) => Math.abs(Math.log(ratio / value));
 	return SIZES.reduce((best, item) => (distance(item.ratio) < distance(best.ratio) ? item : best)).size;
+}
+
+/** 错误原因；Node 的 fetch 把连接失败、DNS 错误这类具体原因放在 cause 里。 */
+function describe(error: unknown): string {
+	if (!(error instanceof Error)) return String(error);
+	const cause = (error as Error & { cause?: unknown }).cause;
+	return cause instanceof Error ? `${error.message}（${cause.message}）` : error.message;
 }
 
 /** 默认的 `content-type` 和 `authorization`，再合并 `options.headers`；值为 null 的项去掉同名请求头。 */

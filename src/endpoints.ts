@@ -193,7 +193,7 @@ export class Endpoints {
 		const models = service && resolved ? this.enabledModels(service) : [];
 		// 没有密钥时 pi 也能注册，但会让用户去 /login 输入密钥，和本插件的密钥管理冲突，所以不注册。
 		// 对话模型和图像模型都没有时也不注册。
-		if (!service || !resolved || (models.length === 0 && !service.images?.length)) {
+		if (!service || !resolved || (models.length === 0 && imageIds(service).length === 0)) {
 			this.unregister(name);
 			return;
 		}
@@ -718,14 +718,19 @@ export class Endpoints {
 		this.registerAll();
 	}
 
-	/** 添加或删除一个图像模型。id 去掉首尾空格，重复添加不报错；列表空了就从配置里去掉这个字段。 */
+	/**
+	 * 添加或删除一个图像模型。id 去掉首尾空格，重复添加不报错、不改顺序；列表空了就从配置里去掉这个字段。
+	 * 手工写坏的 `images` 先报错，免得把坏的项一起写回去。
+	 */
 	setImageModel(name: string, id: string, enabled: boolean): void {
 		this.beginChange();
 		const service = this.requireService(name);
+		const problem = imagesProblem(service.images);
+		if (problem) throw new Error(problem);
 		const trimmed = id.trim();
 		if (enabled && !trimmed) throw new Error("图像模型的 ID 不能为空");
-		const list = (service.images ?? []).filter((item) => item !== trimmed);
-		if (enabled) list.push(trimmed);
+		const current = service.images ?? [];
+		const list = !enabled ? current.filter((item) => item !== trimmed) : current.includes(trimmed) ? current : [...current, trimmed];
 		service.images = list.length ? list : undefined;
 		saveConfig(this.config);
 		this.registerAll();
@@ -868,12 +873,18 @@ function serviceProblem(service: ServiceConfig): string | undefined {
 	return imagesProblem(service.images) ?? headersProblem(service.headers);
 }
 
+/** 服务里合法的图像模型 ID。手工写坏的 `images` 由 `serviceProblem()` 报错，这里只保证读取时不出错。 */
+export function imageIds(service: ServiceConfig): string[] {
+	return Array.isArray(service.images) ? service.images.filter((id): id is string => typeof id === "string") : [];
+}
+
 function imagesProblem(images: unknown): string | undefined {
 	if (images === undefined) return undefined;
 	if (!Array.isArray(images)) return "图像模型要写成字符串数组";
 	const seen = new Set<string>();
 	for (const id of images) {
 		if (typeof id !== "string" || !id.trim()) return "图像模型的 ID 要是非空字符串";
+		if (id.trim() !== id) return `图像模型 ${JSON.stringify(id)} 的首尾有空格`;
 		if (seen.has(id)) return `图像模型 ${id} 重复了`;
 		seen.add(id);
 	}
@@ -942,7 +953,7 @@ const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
  * 和密钥一起放进 `generateImages()` 的 `options`；请求头同样会被当作 $ENV 和 !命令 解释，所以也要转义。
  */
 function imageModels(service: ServiceConfig) {
-	return (service.images ?? []).map((id) => ({
+	return imageIds(service).map((id) => ({
 		type: "image" as const,
 		id,
 		name: id,

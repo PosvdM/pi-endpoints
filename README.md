@@ -64,10 +64,12 @@ const result = await models.generateImages(
 	{ input: [{ type: "text", text: "一只坐在窗台上的猫" }] },
 	{ aspectRatio: "16:9" },
 );
-for (const block of result.output) if (block.type === "image") image(block);
+if (result.stopReason !== "stop") console.log(result.errorMessage);
+// 服务端返回图片链接而不是图片时，链接在文字块里。
+for (const block of result.output) block.type === "image" ? image(block) : console.log(block.text);
 ```
 
-请求发到服务的 `/v1/images/generations`，密钥和服务的请求头与对话模型相同。`input` 里的文字块合并成提示词，图片块作为参考图。`size` 写成 `1024x1536` 这样的宽×高时按尺寸发送，写成 `2K` 这类写法时按分辨率发送；`aspectRatio` 换算成 `1024x1024`、`1024x1536`、`1536x1024` 中最接近的一个，`size` 已经给了宽×高时不用它。
+请求发到服务的 `/v1/images/generations`，密钥和服务的请求头与对话模型相同。`input` 里的文字块合并成提示词，图片块作为参考图。`size` 写成 `1024x1536` 这样的宽×高时按尺寸发送，写成 `2K` 这类写法时按分辨率发送；`aspectRatio` 换算成 `1024x1024`、`1024x1536`、`1536x1024` 中最接近的一个；`size` 写的是分辨率时，比例原样发送，由服务端按这个分辨率和比例出图；`size` 已经给了宽×高时不用 `aspectRatio`。
 
 限制：
 

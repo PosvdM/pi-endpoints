@@ -1399,6 +1399,21 @@ describe("图像模型", () => {
 		expect([...section().querySelectorAll(".image-list li .mono")].map((item) => item.textContent)).toEqual(["agy-cli/gemini-3.1-flash-image"]);
 	});
 
+	it("添加请求排队期间改了输入框，成功后不清掉新输入的内容", async () => {
+		const server = fakeServer(state([service("relay", [])]));
+		await open(server);
+		const gate = deferred<Json>();
+		server.handlers.setImageModel = () => gate.promise;
+		const input = () => $(".image-add input") as HTMLInputElement;
+		await type(input(), "a");
+		(byText(".image-add button", "添加") as HTMLButtonElement).click();
+		await settle();
+		await type(input(), "b");
+		gate.resolve(state([service("relay", [], { images: ["a"] })]));
+		await settle();
+		expect(input().value).toBe("b");
+	});
+
 	it("添加失败时保留输入框的内容，切到别的服务后不带过去", async () => {
 		const server = fakeServer(state([service("a", []), service("b", [])]));
 		await open(server);

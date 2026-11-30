@@ -62,9 +62,9 @@
 
 - 请求 `POST {baseUrl}/images/generations`，请求头是 `content-type: application/json`、有密钥时的 `authorization: Bearer <apiKey>`，再合并 `options.headers`（不分大小写覆盖，值为 `null` 时去掉同名请求头）。用 `options.fetch`（没有时用全局 `fetch`），支持 `onPayload` 替换请求体和 `onResponse`。
 - 请求体：`model`、`prompt`（`context.input` 里的文字块用换行连起来）、`response_format: "b64_json"`；有图片块时加 `images`，每项是 `data:<mimeType>;base64,<data>`。`images` 是 Magpie 的扩展字段，OpenAI 标准用的是 `/v1/images/edits`。
-- 尺寸：`options.size` 是 `宽x高` 时放进 `size`，是 `1K`、`2K` 这类时放进 `resolution`（Magpie 的请求体有这个字段）。`options.aspectRatio` 由 `sizeForAspectRatio()` 按比例的对数差换算成最接近的 `1024x1024`、`1024x1536` 或 `1536x1024`，只在 `size` 没有给出宽×高时使用，认不出时不发送。pi 1.5 起 `ImagesOptions` 才有这两个字段，插件按可选字段读取。
+- 尺寸：`options.size` 是 `宽x高` 时放进 `size`，是 `1K`、`2K` 这类时放进 `resolution`（Magpie 的请求体有这个字段）。`options.aspectRatio` 只在 `size` 没有给出宽×高时使用，认不出时不发送：没有 `resolution` 时由 `sizeForAspectRatio()` 按比例的对数差换算成最接近的 `1024x1024`、`1024x1536` 或 `1536x1024`，OpenAI 的图像接口只认像素尺寸；有 `resolution` 时把比例写成 `宽:高` 放进 `size`，因为 Magpie 收到像素尺寸时会丢掉 `resolution`，比例写在 `size` 里才能和它并存。pi 1.5 起 `ImagesOptions` 才有这两个字段，插件按可选字段读取。
 - 返回：顶层的 `text` 转成文字块放在最前面；`data[].b64_json` 转成图片块，类型取 `mime_type`，没有时用 `image/png`；`data[].url` 转成文字块；`usage` 的 `input_tokens`、`output_tokens`、`total_tokens` 转成 pi 的 `usage`，花费为 0。
-- 出错时不抛出，返回 `stopReason: "error"`（signal 已中止时为 `"aborted"`）和 `errorMessage`。HTTP 错误写成“服务端返回 HTTP <状态码>：<原因>”，原因取响应里的 `error.message`（或字符串 `error`），没有时取响应原文的前 500 个字符。响应里既没有图片也没有文字时按错误处理。
+- 出错时不抛出，返回 `stopReason: "error"`（signal 已中止时为 `"aborted"`）和 `errorMessage`。HTTP 错误写成“服务端返回 HTTP <状态码>：<原因>”，原因取响应里的 `error.message`（或字符串 `error`），没有时取响应原文的前 500 个字符。响应里既没有图片也没有文字时按错误处理，响应带 `error` 时用它作为原因（有的中转站出错时也回 200）。网络错误带上 `cause` 里的具体原因。
 
 兼容性：pi 1.3.0 起的 `extensionModelFromDefinition()`（`dist/core/provider-composer.js`）就支持扩展注册 `type: "image"` 的模型和 `ProviderConfig.images`，所以不区分 pi 版本。已在 pi 1.3.0 和 1.7.0 里用 codemode 的 `models.generateImages()` 实际出图验证。
 
@@ -109,8 +109,8 @@ pi 的 Anthropic 实现按模型能力和请求内容生成 beta 列表（如 `m
 - `overrides` 的字段见 `src/config.ts` 的 `ModelOverride`，保存前由 `validateOverride()` 校验。`thinkingLevels` 是 pi 的档位名列表，空数组表示不支持调节思考；列表里的 `off` 和 `none` 都表示可以关闭思考，转换时统一写成 `none`。也可以直接写 `thinkingLevelMap`，它优先于 `thinkingLevels`。
 - `disabled: true` 表示停用整个服务，不注册到 pi，其余字段照常保存。服务启用时不写这个字段。编辑服务设置时沿用原值，只有 `setServiceDisabled()` 修改它。
 - `latestPerFamily: true` 表示开启[每系最新](#每系最新)。没开启时不写这个字段。新建服务时按 `saveService` 收到的值保存（不传时关闭）；编辑服务设置时沿用原值，之后只有 `setLatestPerFamily()` 修改它。
-- `images` 是已添加的[图像模型](#图像模型) ID，和 `enabled` 分开。没有时不写这个字段，删到一个不剩时去掉。只有 `setImageModel()` 修改它，编辑服务设置和改名时沿用原值。
-- 服务配置由 `serviceProblem()` 校验：服务名、`http(s)` 地址、`defaultApi` 属于 `SUPPORTED_APIS`、`apiKeyEnv` 是合法的环境变量名、`images` 是不重复的非空字符串数组、请求头的值都是字符串。手工写坏的服务不注册，原因显示在状态里。
+- `images` 是已添加的[图像模型](#图像模型) ID，和 `enabled` 分开。没有时不写这个字段，删到一个不剩时去掉。只有 `setImageModel()` 修改它，编辑服务设置和改名时沿用原值。`normalizeService()` 原样保留这个字段交给校验，所以内存里可能是手工写坏的值：读取一律经过 `imageIds()`（只取字符串项），`setImageModel()` 写坏时拒绝修改。
+- 服务配置由 `serviceProblem()` 校验：服务名、`http(s)` 地址、`defaultApi` 属于 `SUPPORTED_APIS`、`apiKeyEnv` 是合法的环境变量名、`images` 是不重复、首尾没有空格的非空字符串数组、请求头的值都是字符串。手工写坏的服务不注册，原因显示在状态里。
 
 `endpoints-auth.json` 的格式是 `{ "<服务名>": { "apiKey": "..." } }`。在 macOS 和 Linux 上写入时把权限设为 600。
 
@@ -419,7 +419,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - `POST /api/<操作>` 执行 `saveService`、`removeService`、`setKey`、`setServiceDisabled`、`setLatestPerFamily`、`applyLatestOnce`、`setEnabled`、`setImageModel`、`setOverride`、`setDefaultModel`、`clearDefaultModel`，成功时返回最新状态，失败时返回 400 和 `{ error }`。状态里每个服务带 `images`（已添加的图像模型 ID，没有时为空数组）、`latestPerFamily` 布尔值，以及 `updates: Array<{ from, to }>`：开关关着时，现在打开开关会做的替换，只用于提示，由 `updates()` 计算，为空的情况见[新版提醒](#新版提醒)。
 - `setLatestPerFamily` 的请求体是 `{ name, latestPerFamily }`。打开时先按缓存的目录执行一次[每系最新](#每系最新)，再返回状态。
 - `applyLatestOnce` 的请求体是 `{ name }`，按“每系最新”的规则把这个服务已启用的旧版换成新版一次，不改开关，和打开开关一样替换 pi 设置并在 pi 里提示（见[执行时机](#执行时机)），返回状态和 `replaced: Array<{ from, to }>`（没有可换的时为空数组）。
-- `setImageModel` 的请求体是 `{ name, id, enabled }`：`enabled` 为 `true` 时添加图像模型，否则删除。`id` 去掉首尾空格，添加空 ID 时返回 400，重复添加不报错。和其他修改操作一样经过 `beginChange()`、保存和 `registerAll()`。
+- `setImageModel` 的请求体是 `{ name, id, enabled }`：`enabled` 为 `true` 时添加图像模型，否则删除。`id` 去掉首尾空格，添加空 ID、`enabled` 不是布尔值、配置里的 `images` 已经写坏时返回 400，重复添加不报错、不改顺序。和其他修改操作一样经过 `beginChange()`、保存和 `registerAll()`。
 - `clearDefaultModel` 的请求体是 `{ name, id }`，即页面显示的默认模型；和当前的不一致时不清除，返回 200、最新状态和 `defaultChanged: true`。
 - 每个服务的 `status` 里可能有 `syncError`：配置已保存，但向运行中的 pi 注册或注销时出错，页面在服务顶部显示原因并提示 `/reload`。
 - `setEnabled` 启用 models.dev 标为非 `chat` 类型的模型时返回 400，错误信息说明模型类型，如"jev-latest 是分类模型，pi 不能拿它对话"；停用不受限制。`setDefaultModel` 对这类模型同样返回 400。
@@ -496,7 +496,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - 添加服务时，`slugify()` 按显示名生成名字，用户手动改过名字后停止跟随，把名字清空后重新跟随；名字在失焦时去掉首尾空格并转为小写。添加表单里的“每个系列只保留最新版”默认勾选，提交时作为 `service.latestPerFamily` 发送；修改已有服务时不带这个字段。提交期间按钮显示“添加中…”或“保存中…”且不能点。
 - “每个系列只保留最新版”开关在“模型”页的前缀按钮一行里，紧挨“已启用”，旁边写明“已开启”或“未开启”，悬停时显示规则。服务的 `updates` 不为空时，左栏服务名旁显示“有新版”；开关关着时，“模型”页顶部显示横幅，列出替换，“换成新版”调用 `applyLatestOnce` 并提示换了哪些，“开启自动替换”调用 `setLatestPerFamily`。pi 里的[新版提醒](#新版提醒)引用这两个按钮名，改按钮名时要同步改提醒的文案和 README。
 - 网址带 `service` 参数且服务存在时，打开页面后选中这个服务的“模型”页；否则选中第一个服务。
-- “图像模型”一节（`ImageModels`）在“模型”页的图例下方，以服务名为 key 渲染，输入框里没添加的内容不会带到别的服务。只有添加和删除，都经过 `store.act("setImageModel")`；添加成功后清空输入框，失败时保留。不提供测试按钮，图像模型也不进模型表、不能设为默认模型。
+- “图像模型”一节（`ImageModels`）在“模型”页的图例下方，以服务名为 key 渲染，输入框里没添加的内容不会带到别的服务。只有添加和删除，都经过 `store.act("setImageModel")`；添加成功后，输入框里还是这个 ID 时清空（请求排队期间可能已经换成下一个），失败时保留。不提供测试按钮，图像模型也不进模型表、不能设为默认模型。
 - 刷新失败时，顶部已经显示“刷新失败：原因”，服务页头下方同样原因的错误条不再重复显示，关掉顶部提示后再显示。
 
 修改管理页时按 [`test/web-ui-checklist.md`](../test/web-ui-checklist.md) 逐条核对，那里列出了界面必须保留的行为和覆盖它们的测试。

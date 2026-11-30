@@ -327,10 +327,27 @@ describe("管理页的操作", () => {
 		expect(empty.status).toBe(400);
 		expect((await empty.json()).error).toBe("图像模型的 ID 不能为空");
 		expect((await call("/api/setImageModel", { name: "relay", enabled: true })).status).toBe(400);
+		// 缺少或写错 enabled 时不当成删除。
+		for (const enabled of [undefined, null, "false"]) {
+			const bad = await call("/api/setImageModel", { name: "relay", id: "codex/gpt-image-2", enabled });
+			expect(bad.status).toBe(400);
+		}
+		expect((await (await call("/api/state")).json()).services[0].images).toHaveLength(2);
 
 		await call("/api/setImageModel", { name: "relay", id: "codex/gpt-image-2", enabled: false });
 		state = await (await call("/api/setImageModel", { name: "relay", id: "agy-cli/gemini-3.1-flash-image", enabled: false })).json();
 		expect(state.services[0]).toMatchObject({ images: [], status: { registered: false } });
+	});
+
+	it("手工写坏的 images 在状态里只取字符串项", async () => {
+		writeFileSync(
+			join(temp.dir, "endpoints.json"),
+			JSON.stringify({ services: [{ name: "a", baseUrl: "https://a.test", images: "img" }, { name: "b", baseUrl: "https://b.test", images: ["img", 1] }] }),
+		);
+		// 修改操作会重新读取文件。
+		const state = await (await call("/api/setKey", { name: "a", apiKey: "k" })).json();
+		expect(state.services.map((service: { images: unknown }) => service.images)).toEqual([[], ["img"]]);
+		expect(state.services[0].status.error).toBe("图像模型要写成字符串数组");
 	});
 });
 

@@ -616,6 +616,7 @@ describe("图像模型", () => {
 			[["img", ""], "图像模型的 ID 要是非空字符串"],
 			[["img", 1], "图像模型的 ID 要是非空字符串"],
 			[["img", "img"], "图像模型 img 重复了"],
+			[[" img"], "图像模型 \" img\" 的首尾有空格"],
 		];
 		writeFileSync(
 			join(temp.dir, "endpoints.json"),
@@ -627,6 +628,19 @@ describe("图像模型", () => {
 		endpoints.registerAll();
 		expect(providers.size).toBe(0);
 		expect(endpoints.status().map((status) => status.error)).toEqual(cases.map(([, error]) => error));
+		// 写坏时拒绝修改，不把坏的项一起写回去。
+		expect(() => endpoints.setImageModel("s0", "other", true)).toThrow("图像模型要写成字符串数组");
+		expect(() => endpoints.setImageModel("s1", "other", true)).toThrow("图像模型的 ID 要是非空字符串");
+	});
+
+	it("重复添加不改变顺序", () => {
+		const { pi } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.saveService({ name: "relay", baseUrl: "https://relay.test", enabled: [], overrides: {} });
+		endpoints.setImageModel("relay", "a", true);
+		endpoints.setImageModel("relay", "b", true);
+		endpoints.setImageModel("relay", "a", true);
+		expect(endpoints.service("relay")?.images).toEqual(["a", "b"]);
 	});
 
 });

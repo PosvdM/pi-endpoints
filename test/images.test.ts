@@ -74,7 +74,7 @@ describe("generateImages 的请求", () => {
 		expect(sent[0].headers.has("authorization")).toBe(false);
 	});
 
-	it("宽×高放进 size，1K 这类放进 resolution；aspectRatio 只在 size 没给宽×高时换算", async () => {
+	it("宽×高放进 size，1K 这类放进 resolution；aspectRatio 只在 size 没给宽×高时使用，有 resolution 时原样放进 size", async () => {
 		const { fetch, sent } = fakeFetch(ok({ data: [{ b64_json: "AAA" }] }));
 		await generateImages(model, text("x"), { fetch, size: "1536X1024", aspectRatio: "9:16" } as never);
 		await generateImages(model, text("x"), { fetch, size: "2K", aspectRatio: "16:9" } as never);
@@ -82,7 +82,7 @@ describe("generateImages 的请求", () => {
 		await generateImages(model, text("x"), { fetch, aspectRatio: "方形" } as never);
 		expect(sent.map(({ body }) => [body.size, body.resolution])).toEqual([
 			["1536x1024", undefined],
-			["1536x1024", "2K"],
+			["16:9", "2K"],
 			["1024x1536", undefined],
 			[undefined, undefined],
 		]);
@@ -153,6 +153,12 @@ describe("generateImages 的返回", () => {
 		expect(result).toMatchObject({ stopReason: "error", errorMessage: "服务端没有返回图片" });
 	});
 
+	it("HTTP 200 但只带 error 时用它作为原因", async () => {
+		const { fetch } = fakeFetch(ok({ error: { message: "quota exceeded" } }));
+		const result = await generateImages(model, text("x"), { fetch });
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: "quota exceeded" });
+	});
+
 	it("中止时 stopReason 为 aborted", async () => {
 		const controller = new AbortController();
 		const fetch = (async () => {
@@ -166,9 +172,9 @@ describe("generateImages 的返回", () => {
 
 	it("网络错误时 stopReason 为 error", async () => {
 		const fetch = (async () => {
-			throw new TypeError("fetch failed");
+			throw new TypeError("fetch failed", { cause: new Error("connect ECONNREFUSED") });
 		}) as unknown as typeof globalThis.fetch;
 		const result = await generateImages(model, text("x"), { fetch });
-		expect(result).toMatchObject({ stopReason: "error", errorMessage: "fetch failed" });
+		expect(result).toMatchObject({ stopReason: "error", errorMessage: "fetch failed（connect ECONNREFUSED）" });
 	});
 });
