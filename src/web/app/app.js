@@ -3,6 +3,7 @@
 import { render } from "preact";
 import { useEffect, useReducer, useRef, useState } from "preact/hooks";
 import { Drawer } from "./drawer.js";
+import { ImageModels } from "./images.js";
 import { ModelsPage } from "./models.js";
 import { Nav, serviceGroups } from "./nav.js";
 import { DangerCard, KeyCard, ServiceForm } from "./settings.js";
@@ -69,7 +70,7 @@ export function App({ store, initialService }) {
 
 	// 当前服务名；"" 表示添加服务，null 表示还没加载完。
 	const [current, setCurrent] = useState(/** @type {string | null} */ (null));
-	const [tab, setTab] = useState(/** @type {"models" | "settings"} */ ("models"));
+	const [tab, setTab] = useState(/** @type {"models" | "images" | "settings"} */ ("models"));
 	const [openModel, setOpenModel] = useState(/** @type {string | null} */ (null));
 	const [view, setViewState] = useState(EMPTY_VIEW);
 	const [collapsed, setCollapsed] = useState(() => new Set());
@@ -160,6 +161,10 @@ export function App({ store, initialService }) {
 		}
 		parts.push(html`<div class="tabs">
 			<button class=${`tab${tab === "models" ? " active" : ""}`} onClick=${() => setTab("models")}>模型<span class="count">${service.models.length}</span></button>
+			<button class=${`tab${tab === "images" ? " active" : ""}`} onClick=${() => {
+				setTab("images");
+				setOpenModel(null);
+			}}>图像模型<span class="count">${service.images?.length ?? 0}</span></button>
 			<button class=${`tab${tab === "settings" ? " active" : ""}`} onClick=${() => {
 				setTab("settings");
 				setOpenModel(null);
@@ -168,6 +173,8 @@ export function App({ store, initialService }) {
 		if (tab === "models") {
 			parts.push(html`<${ModelsPage} store=${store} service=${service} view=${view} setView=${setView} frozen=${frozen}
 				collapsed=${collapsed} toggleGroup=${toggleGroup} openModel=${openModel} onOpen=${setOpenModel} />`);
+		} else if (tab === "images") {
+			parts.push(html`<${ImageModels} key=${`images/${service.name}`} store=${store} service=${service} drafts=${drafts} />`);
 		} else {
 			parts.push(html`<${KeyCard} key=${`key/${service.name}`} store=${store} service=${service} drafts=${drafts} />`);
 			parts.push(html`<${ServiceForm} key=${`edit/${service.name}/${formEpoch}`} store=${store} service=${service} drafts=${drafts} onSaved=${(/** @type {string} */ name) => {

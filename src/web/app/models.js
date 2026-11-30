@@ -131,39 +131,6 @@ function ModelRow({ store, service, model, open, onOpen }) {
 	</tr>`;
 }
 
-/**
- * “图像模型”一节：列出已添加的模型 ID，可以添加和删除。服务的模型目录不列出图像模型，只能手动填写。
- * 调用方以服务名为 key 渲染，输入框里没添加的内容只属于这个服务。
- * @param {{ store: Store; service: Service }} props
- */
-function ImageModels({ store, service }) {
-	const [value, setValue] = useState("");
-	const images = service.images ?? [];
-	/** @param {Event} event */
-	const add = async (event) => {
-		event.preventDefault();
-		const id = value.trim();
-		if (!id) return;
-		// 请求排队期间输入框可能已经换成下一个 ID，这时不清空。
-		if (await store.act("setImageModel", { name: service.name, id, enabled: true }, { okText: "已添加图像模型" })) {
-			setValue((current) => (current.trim() === id ? "" : current));
-		}
-	};
-	/** @param {string} id */
-	const remove = (id) => store.act("setImageModel", { name: service.name, id, enabled: false }, { okText: "已删除图像模型" });
-	return html`<div class="card image-models">
-		<h3>图像模型</h3>
-		<div class="hint image-hint">供 codemode 的 <span class="mono">models.generateImages()</span> 出图，在 pi 里写成 <span class="mono">${service.name}/模型 ID</span>。服务的模型目录不列出图像模型，请按服务的设置填写 ID。</div>
-		${images.length
-			? html`<ul class="image-list">${images.map((id) => html`<li key=${id}><span class="mono">${id}</span><button class="btn small danger" onClick=${() => remove(id)}>删除</button></li>`)}</ul>`
-			: html`<div class="hint">还没有添加图像模型</div>`}
-		<form class="key-row image-add" onSubmit=${add}>
-			<input class="input" placeholder="模型 ID，如 codex/gpt-image-2" value=${value} onInput=${(/** @type {Event} */ event) => setValue(/** @type {HTMLInputElement} */ (event.currentTarget).value)} />
-			<button class="btn" type="submit" disabled=${!value.trim()}>添加</button>
-		</form>
-	</div>`;
-}
-
 // 参数来源图例旁边的 models.dev 状态：正在拉取、数据更新时间或失败原因。从没拉过时不显示。
 /** @param {{ status: import("./util.js").State["modelsDev"] }} props */
 function ModelsDevStatus({ status }) {
@@ -255,6 +222,5 @@ export function ModelsPage({ store, service, view, setView, frozen, collapsed, t
 			<${ModelsDevStatus} status=${store.get().data.modelsDev} />
 			<span class="spacer"></span><span>点击查看详情和手动设置</span>
 		</div>
-		<${ImageModels} key=${service.name} store=${store} service=${service} />
 	</div>`;
 }

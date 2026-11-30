@@ -187,8 +187,7 @@ tr:hover .star.off, .star.off:focus-visible, .drawer-head .star.off { opacity: 1
 .actions { display: flex; gap: 8px; align-items: center; margin-top: 18px; }
 .key-row { display: flex; gap: 8px; }
 .key-pill { margin-left: 6px; }
-.card.image-models { margin-top: 24px; }
-.image-hint { margin: -6px 0 12px; }
+.image-hint { margin: 0 0 12px; }
 .image-list { list-style: none; margin: 0 0 12px; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
 .image-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 6px 6px 12px; }
 .image-list li + li { border-top: 1px solid var(--line); }

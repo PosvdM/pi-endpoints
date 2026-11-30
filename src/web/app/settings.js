@@ -16,6 +16,8 @@ export const draftKey = {
 	service: (name) => `service:${name ?? ""}`,
 	/** @param {string} name */
 	key: (name) => `key:${name}`,
+	/** @param {string} name 图像模型页输入框里没添加的 ID */
+	image: (name) => `image:${name}`,
 };
 
 // one-time-code 让 Chrome 不把网站密码填进密钥框；off 对密码框无效，new-password 会弹出生成密码。
@@ -128,11 +130,13 @@ export function ServiceForm({ store, service: shown, drafts, onSaved }) {
 		setBusy(false);
 		if (data) {
 			drafts.delete(draft);
-			// 改名后，旧名下没保存的密钥跟着服务换到新名下，免得改回旧名时又冒出来。
+			// 改名后，旧名下没保存的密钥和图像模型 ID 跟着服务换到新名下，免得改回旧名时又冒出来。
 			if (service && service.name !== name) {
-				const typed = drafts.get(draftKey.key(service.name));
-				drafts.delete(draftKey.key(service.name));
-				if (typed) drafts.set(draftKey.key(name), typed);
+				for (const key of [draftKey.key, draftKey.image]) {
+					const typed = drafts.get(key(service.name));
+					drafts.delete(key(service.name));
+					if (typed) drafts.set(key(name), typed);
+				}
 			}
 			onSaved(name);
 		}

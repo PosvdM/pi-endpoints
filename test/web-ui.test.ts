@@ -1372,14 +1372,28 @@ describe("改名后的密钥草稿", () => {
 });
 
 describe("图像模型", () => {
+	const openImages = async () => {
+		byText(".tab", "图像模型")?.click();
+		await settle();
+	};
+
+	it("图像模型在单独的标签页，标签上显示数量，不进模型表", async () => {
+		const server = fakeServer(state([service("relay", [model("gpt-6-sol")], { images: ["codex/gpt-image-2"] })]));
+		await open(server);
+		expect($$(".tab").map((tab) => tab.textContent)).toEqual(["模型1", "图像模型1", "服务设置"]);
+		expect($(".image-models")).toBeNull();
+		expect(rowIds()).toEqual(["gpt-6-sol"]);
+		await openImages();
+		expect($(".tab.active")?.textContent).toBe("图像模型1");
+		expect($("table.models")).toBeNull();
+	});
+
 	it("列出已添加的图像模型，添加后清空输入框，删除按钮删掉对应的模型", async () => {
 		const server = fakeServer(state([service("relay", [model("gpt-6-sol")], { images: ["codex/gpt-image-2"] })]));
 		await open(server);
+		await openImages();
 		const section = () => $(".image-models") as HTMLElement;
-		expect(section().querySelector("h3")?.textContent).toBe("图像模型");
 		expect([...section().querySelectorAll(".image-list li .mono")].map((item) => item.textContent)).toEqual(["codex/gpt-image-2"]);
-		// 图像模型不进模型表。
-		expect(rowIds()).toEqual(["gpt-6-sol"]);
 
 		const input = section().querySelector(".image-add input") as HTMLInputElement;
 		const button = section().querySelector(".image-add button") as HTMLButtonElement;
@@ -1391,6 +1405,7 @@ describe("图像模型", () => {
 		expect(server.posts().at(-1)).toEqual({ path: "setImageModel", body: { name: "relay", id: "agy-cli/gemini-3.1-flash-image", enabled: true } });
 		expect(input.value).toBe("");
 		expect([...section().querySelectorAll(".image-list li .mono")].map((item) => item.textContent)).toEqual(["codex/gpt-image-2", "agy-cli/gemini-3.1-flash-image"]);
+		expect($(".tab.active")?.textContent).toBe("图像模型2");
 
 		server.handlers.setImageModel = () => state([service("relay", [model("gpt-6-sol")], { images: ["agy-cli/gemini-3.1-flash-image"] })]);
 		(section().querySelector(".image-list li button") as HTMLButtonElement).click();
@@ -1402,6 +1417,7 @@ describe("图像模型", () => {
 	it("添加请求排队期间改了输入框，成功后不清掉新输入的内容", async () => {
 		const server = fakeServer(state([service("relay", [])]));
 		await open(server);
+		await openImages();
 		const gate = deferred<Json>();
 		server.handlers.setImageModel = () => gate.promise;
 		const input = () => $(".image-add input") as HTMLInputElement;
@@ -1417,6 +1433,7 @@ describe("图像模型", () => {
 	it("添加失败时保留输入框的内容，切到别的服务后不带过去", async () => {
 		const server = fakeServer(state([service("a", []), service("b", [])]));
 		await open(server);
+		await openImages();
 		expect(byText(".image-models .hint", "还没有添加图像模型")).toBeTruthy();
 		server.handlers.setImageModel = () => ({ status: 400, error: "没有名为 a 的服务" });
 		const input = () => $(".image-add input") as HTMLInputElement;
@@ -1428,7 +1445,21 @@ describe("图像模型", () => {
 
 		byText(".svc .name", "b")?.click();
 		await settle();
+		// 换服务后回到“模型”页。
+		expect($(".tab.active")?.textContent).toBe("模型0");
+		await openImages();
 		expect(input().value).toBe("");
+	});
+
+	it("同一服务切换标签页时保留输入框的内容", async () => {
+		const server = fakeServer(state([service("relay", [])]));
+		await open(server);
+		await openImages();
+		await type($(".image-add input") as HTMLInputElement, "img");
+		byText(".tab", "服务设置")?.click();
+		await settle();
+		await openImages();
+		expect(($(".image-add input") as HTMLInputElement).value).toBe("img");
 	});
 });
 
