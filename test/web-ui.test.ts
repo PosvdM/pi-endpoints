@@ -907,7 +907,7 @@ describe("刷新前的修改失败", () => {
 		slow.resolve(Promise.reject(new TypeError("Failed to fetch")) as unknown as Json);
 		await settle();
 		expect(server.posts().map((call) => call.path)).toEqual(["setLatestPerFamily"]);
-		expect($(".banner.err")?.textContent).toContain("Failed to fetch");
+		expect($(".banner.err")?.textContent).toContain("管理页已经关闭");
 		expect(byText(".head .btn", "刷新目录")).toBeTruthy();
 		expect(($(".latest-toggle input") as HTMLInputElement).checked).toBe(true);
 	});
@@ -1071,7 +1071,7 @@ describe("刷新前的修改失败", () => {
 		const refresh = server.posts().find((call) => call.path === "refresh");
 		// 前端已经找不到失败的修改，刷新照样发出，带上 latestPerFamily: false，服务端据此不替换模型。
 		expect(refresh?.body).toEqual({ name: "relay", latestPerFamily: false });
-		expect($(".banner.err")?.textContent).toContain("Failed to fetch");
+		expect($(".banner.err")?.textContent).toContain("管理页已经关闭");
 	});
 
 	it("刷新取消时恢复被别的修改清掉的原错误，编号不变", async () => {
@@ -1460,6 +1460,29 @@ describe("图像模型", () => {
 		await settle();
 		await openImages();
 		expect(($(".image-add input") as HTMLInputElement).value).toBe("img");
+	});
+});
+
+describe("连不上服务端", () => {
+	it("修改操作连不上时提示管理页已经关闭，不显示 Failed to fetch", async () => {
+		const server = fakeServer(state([service("relay", [model("gpt-6-sol")])]));
+		await open(server);
+		server.handlers.setServiceDisabled = () => Promise.reject(new TypeError("Failed to fetch"));
+		toggle($(".svc .switch"));
+		await settle();
+		const text = $(".banner.err")?.textContent ?? "";
+		expect(text).toContain("管理页已经关闭");
+		expect(text).toContain("重新运行 /endpoints");
+		expect(text).not.toContain("Failed to fetch");
+	});
+
+	it("打开页面时连不上，提示只说一遍重新运行 /endpoints", async () => {
+		const server = fakeServer(state([]));
+		server.handlers.state = () => Promise.reject(new TypeError("Failed to fetch"));
+		await open(server);
+		const text = $(".banner.err")?.textContent ?? "";
+		expect(text).toContain("管理页已经关闭");
+		expect(text.split("/endpoints").length).toBe(2);
 	});
 });
 

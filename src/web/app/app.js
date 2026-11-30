@@ -7,7 +7,7 @@ import { ImageModels } from "./images.js";
 import { ModelsPage } from "./models.js";
 import { Nav, serviceGroups } from "./nav.js";
 import { DangerCard, KeyCard, ServiceForm } from "./settings.js";
-import { createStore } from "./store.js";
+import { CLOSED, createStore } from "./store.js";
 import { html } from "./ui.js";
 
 /** @typedef {import("./util.js").Service} Service */
@@ -96,7 +96,7 @@ export function App({ store, initialService }) {
 			store.checkUpdate();
 			// 缓存可能已经过时，比如在服务端停用了模型，所以打开页面时在后台刷新一次。
 			for (const item of state.services) if (!item.status?.disabled && item.status?.keySource) store.refresh(item.name, { background: true });
-		}, (failure) => setLoadFailure(`${failure.message}。请在 pi 里重新运行 /endpoints。`));
+		}, (failure) => setLoadFailure(failure.message === CLOSED ? CLOSED : `${failure.message}。请在 pi 里重新运行 /endpoints。`));
 	}, []);
 
 	/** @param {Partial<View>} patch */

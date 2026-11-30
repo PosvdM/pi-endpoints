@@ -35,6 +35,9 @@ export const pendingKey = {
 	latest: (service) => `latest:${service}`,
 };
 
+/** 连不上服务端时的提示。服务端在启动它的 pi 会话关闭或重新加载时关闭（`session_shutdown`）。 */
+export const CLOSED = "管理页已经关闭，可能是启动它的 pi 会话关闭或重新加载了。请在 pi 里重新运行 /endpoints，在新打开的页面里操作。";
+
 /**
  * @param {{ token: string; fetch?: typeof fetch }} options
  */
@@ -87,11 +90,17 @@ export function createStore({ token, fetch: fetchImpl = (...args) => globalThis.
 	 * @returns {Promise<{ result: any; seq: number }>}
 	 */
 	async function request(path, body) {
-		const response = await fetchImpl(`/api/${path}`, {
-			method: body === undefined ? "GET" : "POST",
-			headers: { "x-endpoints-token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-			body: body === undefined ? undefined : JSON.stringify(body),
-		});
+		let response;
+		try {
+			response = await fetchImpl(`/api/${path}`, {
+				method: body === undefined ? "GET" : "POST",
+				headers: { "x-endpoints-token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+				body: body === undefined ? undefined : JSON.stringify(body),
+			});
+		} catch {
+			// 浏览器只报 Failed to fetch 这类看不出原因的错误。服务端在本机，连不上只可能是它已经关闭。
+			throw new Error(CLOSED);
+		}
 		const result = await response.json().catch(() => ({ error: `服务器返回 ${response.status}` }));
 		if (!response.ok) throw new Error(result.error || `服务器返回 ${response.status}`);
 		return { result, seq: Number(response.headers.get("x-endpoints-seq")) || 0 };

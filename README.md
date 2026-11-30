@@ -32,7 +32,7 @@ pi install npm:pi-endpoints
 
 插件只有一个命令 `/endpoints`，所有操作都在它打开的管理页里完成。
 
-管理页只在本机 `127.0.0.1` 上开放，每次运行 `/endpoints` 都会生成新的随机链接。退出 pi，或者运行 `/reload`、`/new`、`/resume` 这类切换会话的命令后，页面失效，需要重新运行 `/endpoints`。
+管理页只在本机 `127.0.0.1` 上开放，每次运行 `/endpoints` 都会生成新的随机链接。退出 pi，或者运行 `/reload`、`/new`、`/resume` 这类切换会话的命令后，页面失效，需要重新运行 `/endpoints`。在失效的页面上操作时，顶部会提示“管理页已经关闭”。在 pi-web-ui 里，关掉运行 `/endpoints` 的聊天也会让页面失效。
 
 左栏底部显示插件的版本号。npm 上有新版本时，版本号右边出现绿色的向上箭头，点击打开这个版本的 Release 页面；用 `pi update --extensions` 更新。
 
