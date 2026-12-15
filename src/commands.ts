@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describeError, type Endpoints } from "./endpoints.ts";
 import { type WebUI, startWebUI } from "./web/server.ts";
 
-/** `/endpoints` 打开管理页，所有操作都在管理页里完成。 */
+/** `/endpoints` 打开管理页，服务、密钥和模型配置都在管理页里完成。 */
 export function registerCommands(pi: ExtensionAPI, endpoints: Endpoints): void {
 	// 存 Promise 而不是结果，连按两次 /endpoints 时不会启动两个服务器。
 	let web: Promise<WebUI> | undefined;

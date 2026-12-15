@@ -11,6 +11,7 @@
 - **自动选择协议。** 每个模型按服务端信息和模型名，选用 OpenAI Responses、OpenAI Chat Completions、Anthropic Messages 或 Google Generative AI 协议，也可以手动指定。
 - **可以同时接入多个服务。** 每个服务在 pi 里是一个服务商，模型写成 `<服务名>/<模型 id>`，例如 `cpa/gpt-6.1-sol`。
 - **可以添加图像模型。** 添加后，pi codemode 里的 `models.generateImages()` 可以用服务上的模型出图，见[图像模型](#图像模型)。
+- **支持 Astra Persistent 模式。** 对服务端目录列出 `persistent` 的 GPT-6.3 及后续 Astra（`openai-responses`），可通过 `/persistent` 按会话单独开启，不影响 `low` 到 `max` 的常规档位，见[Persistent 模式](#persistent-模式)。
 - **密钥和配置分开存放。** 密钥单独存放在本机，配置文件可以同步到别的电脑。
 
 ## 安装
@@ -30,7 +31,7 @@ pi install npm:pi-endpoints
 
 ## 管理页
 
-插件只有一个命令 `/endpoints`，所有操作都在它打开的管理页里完成。
+服务、密钥和模型配置都在 `/endpoints` 打开的管理页里完成。
 
 管理页只在本机 `127.0.0.1` 上开放，每次运行 `/endpoints` 都会生成新的随机链接。退出 pi，或者运行 `/reload`、`/new`、`/resume` 这类切换会话的命令后，页面失效，需要重新运行 `/endpoints`。在失效的页面上操作时，顶部会提示“管理页已经关闭”。在 pi-web-ui 里，关掉运行 `/endpoints` 的聊天也会让页面失效。
 
@@ -136,6 +137,21 @@ Anthropic Messages 协议的模型默认开启 `sendSessionAffinityHeaders`，�
 走 Anthropic 协议的 Claude 模型，上下文超过 200000 时，插件自动在请求里加上 `anthropic-beta: context-1m-2025-08-07`。CLIProxyAPI 这类背后是 Claude 订阅账号的服务，只有请求带上它才提供 1M 上下文。不需要时，在模型的手动设置里把上下文改成 200000，就不会再加。
 
 在服务或模型的请求头里写的 `anthropic-beta`，会追加到 pi 自己按模型能力生成的 beta 列表里，多个值用逗号分开。
+
+## Persistent 模式
+
+对 pi-endpoints 当前启用、协议为 `openai-responses`、开启了思考调节、且服务端目录列出 `persistent` 的 GPT-6.3 及后续 Astra 模型（兼容路径前缀和日期、变体后缀），插件提供独立的 Persistent 模式，保留 `low` 到 `max` 的常规行为：
+
+- `/persistent` 或 `/persistent status`：查看当前会话的 Persistent 状态。
+- `/persistent on`：为当前会话的当前模型开启 Persistent 模式。
+- `/persistent off`：关闭 Persistent 模式并恢复常规思考档位。
+- `/persistent help`：查看用法和限制。
+
+主要行为与限制：
+
+- 默认关闭，仅作用于当前会话的当前服务和模型，不写入配置文件或会话历史。切换模型、切换会话、`/reload` 或退出 pi 时自动清理，不泄漏到其他会话、共享实例、压缩、分支摘要或管理页测试请求。
+- 开启后，请求发出前将 `reasoning.effort` 设为服务端目录列出的 `persistent` 值，并在请求末尾附加长任务指令、单轮用户任务 24 小时时间预算、UTC 截止时间和当前时间提示。工具调用循环不重置预算，距上次锚点满 12 小时后在下次模型请求时以当前时间重算一轮 24 小时截止时间；任务结束或用户中止后清理本轮预算，不会自动发消息续命或越过用户停止。
+- 若宿主 pi 原生支持 `thinkingLevelMap.persistent`，插件注册符合条件的 Astra 模型时自动提供原生 `persistent` 档位；通过 `/persistent on` 与原生选择保持一致，`/persistent off` 恢复到进入前的档位（或该模型合法的最高非 `persistent` 档位），手动切离原生 `persistent` 档位时立即停止。管理页不显示未支持的档位。
 
 ## 配置文件
 
