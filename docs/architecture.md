@@ -525,18 +525,19 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 2. 解析后的协议和当前模型协议均为 `openai-responses`。
 3. `isAstraPersistentModelId()` 匹配：去掉路径前缀后符合 `^gpt-(\d+(?:\.\d+)*)-astra(?:$|-)`（版本号按数字逐段比较 `>= 6.3`），并排除 `-minimal` 到 `-max` 的固定档位别名。
 4. 模型开启了思考调节（`resolved.reasoning.value === true`），且手动 `override.thinkingLevelMap` 未把 `persistent` 设为 `null`。
-5. 服务端目录缓存里该模型的 `reasoningLevels` 明确包含 `persistent`（大小写不敏感匹配，保留目录原始字符串作为发出的 `reasoning.effort`）。
+5. 目录缓存来源 `catalog.baseUrl` 与当前服务根地址一致（排除缺少 `baseUrl` 的旧格式缓存和旧地址缓存），且解析后的模型调用地址（以及运行期 `ctx.model.baseUrl`）与当前服务的 `openai-responses` 地址（`<服务根地址>/v1`）一致。
+6. 服务端目录缓存里该模型的 `reasoningLevels` 明确包含 `persistent`（大小写不敏感匹配，保留目录原始字符串作为主对话请求发出的 `effort`）。
 
 ### 原生档位探测与模型注册
 
-- `hostSupportsNativePersistent()` 通过 `@earendil-works/pi-ai` 导出的 `getSupportedThinkingLevels`（在 pi 1.3.0、1.9.1、1.10.0 的扩展加载器中均指向宿主自带的 `@earendil-works/pi-ai`）探测宿主是否对带 `thinkingLevelMap.persistent` 的模型提供原生 `persistent` 档位。
-- 宿主支持时，`src/endpoints.ts` 的 `toPiModel()` 在 `register()` 与 `refreshModels()` 输出的模型配置上仅为满足支持条件的 Astra 补充 `thinkingLevelMap.persistent = effort`；宿主不支持时保持原样。
+- `hostSupportsNativePersistent()` 通过 `@earendil-works/pi-ai` 导出的 `getSupportedThinkingLevels`（在 pi 1.3.0、1.9.1、1.10.0 的扩展加载器中均指向宿主自带的 `@earendil-works/pi-ai`）探测宿主是否对带非空 `thinkingLevelMap.persistent` 的模型提供原生 `persistent` 档位；探针映射值使用常规档位（`"high"`）。
+- 宿主支持时，`src/endpoints.ts` 的 `toPiModel()` 在 `register()` 与 `refreshModels()` 输出的模型配置上仅为满足支持条件的 Astra 补充 `thinkingLevelMap.persistent = pickPersistentFallbackEffort(config.thinkingLevelMap)`（优先 `high`，否则依次回退到其他合法常规档位）；宿主不支持时保持原样。这样，所有未经过主对话 `before_provider_request` 钩子的请求（例如 Pi 通过 `streamSimple` 发出的压缩、分支摘要与错误报告摘要）都会安全回退到常规档位，不会发出 `effort=persistent`。
 - `PI_LEVELS`、`resolve.ts` 的 `ResolvedModel.thinkingLevelMap`、管理页模型视图（`supportedLevels()`）与 `testModel()` 均不加入 `persistent`，因此管理页不展示未支持的档位，也不影响普通 `max` 与测试请求。
 
 ### 命令与原生档位协同
 
 - `/persistent` 支持 `on`、`off`、`status`（无参数等同 `status`）与 `help`，并提供参数补全。
-- 宿主与当前模型支持原生 `persistent` 时，`/persistent on` 记下当前思考档位并调用 `pi.setThinkingLevel("persistent")`；`/persistent off` 通过 `pickRestoreThinkingLevel()` 优先恢复进入前的合法档位，否则恢复为模型合法的最高非 `persistent` 档位。用户直接通过宿主切入原生 `persistent` 时，按 `pi.getThinkingLevel() === "persistent"` 复用同一套时间预算与请求改造；用户手动切离（`thinking_level_select` 的 `previousLevel === "persistent"` 且 `level !== "persistent"`）时立即停止并清理状态。
+- 宿主与当前模型支持原生 `persistent` 时，`/persistent on` 记下当前思考档位并调用 `pi.setThinkingLevel("persistent")`；`/persistent off` 通过 `pickRestoreThinkingLevel()` 优先恢复进入前的合法档位，否则恢复为模型合法的最高非 `persistent` 档位。用户直接通过宿主切入原生 `persistent` 时，按 `pi.getThinkingLevel() === "persistent"` 复用同一套时间预算与请求改造（若当前模型不满足支持条件则立即退回常规档位）；用户手动切离（`thinking_level_select` 的 `previousLevel === "persistent"` 且 `level !== "persistent"`）时立即停止并清理状态。
 - 宿主不支持原生 `persistent` 时，`/persistent on` 将会话内目标记在闭包变量 `commandTarget`（`{ provider, id }`）中，不改 `pi.setThinkingLevel()`。
 
 ### 时间预算与请求体改造
@@ -547,13 +548,13 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
   - `agent_settled`（含正常结束与用户中止）和 `session_tree` 调用 `reset()`；插件不注册自动续命消息，也不拦截用户中止。
 - `applyPersistentPayload()` 在 `before_provider_request` 中处理 OpenAI Responses 请求体：
   - 校验 `payload.model === ctx.model.id` 且 `Array.isArray(payload.input)`，避免误改非 Responses 或非目标模型请求。
-  - 将顶层 `reasoning.effort` 设为目录的 `persistent` 值，保留其余 `reasoning` 字段（缺省 `summary` 补 `"auto"`）并确保 `include` 含 `"reasoning.encrypted_content"`。
-  - 保留 `input` 历史消息中的 `configuration_update` 项（保持稳定前缀缓存）；当原请求包含 `configuration_update`（如 pi 1.10.0 在 `supportsMidConvoEffort: true` 下把顶层设为 `medium` 并在末尾追加 `configuration_update`）时，去掉末尾旧的 `configuration_update`，在追加尾部提示后再补一条 `effort` 一致的 `configuration_update`，消除顶层与配置更新之间的冲突。
+  - 确保 `include` 含 `"reasoning.encrypted_content"`，保留原 `reasoning` 的其他字段（缺省 `summary` 补 `"auto"`）。
+  - 当原请求包含 `configuration_update`（例如 pi 1.10.0 在 `supportsMidConvoEffort: true` 下把顶层 `reasoning.effort` 固定为 `"medium"` 并在 `input` 末尾附加 `configuration_update`）时，保留 Pi 的顶层 `reasoning.effort` 与全部历史 `configuration_update` 以维持前缀缓存，仅在追加尾部提示后用末尾 `configuration_update` 传递目录的 `persistent` 值（若末尾原有当前更新项则只替换最后一条，不改动历史更新项）；普通请求（无 `configuration_update`）直接将顶层 `reasoning.effort` 设为目录的 `persistent` 值。
   - 在 `input` 末尾追加一条临时 `developer`（当 `compat.supportsDeveloperRole === false` 时为 `system`）消息，携带长任务指令、UTC 截止时间与当前 UTC 时间。不修改 `input[0]` 或任何历史消息，也不写入会话历史，关闭后后续请求无残留。
 
 ### 状态隔离
 
-所有运行期状态（`commandTarget`、`previousThinkingLevel`、`PersistentTurnTracker`）保存在 `registerPersistent()` 的闭包中，每个插件实例（单个会话）相互独立。`session_start`、`session_shutdown`、`model_select` 均清理会话内状态与状态栏；每次请求前实时复查 `checkPersistentSupport()`，模型或服务被停用后立即失效。压缩、分支摘要和管理页 `testModel()` 均直接调用 `completeSimple()`，不经过 `before_provider_request`，不会受 Persistent 状态影响。
+所有运行期状态（`commandTarget`、`previousThinkingLevel`、`PersistentTurnTracker`）保存在 `registerPersistent()` 的闭包中，每个插件实例（单个会话）相互独立。`session_start`（含 `startup`、`reload`、`new`、`resume`、`fork`）、`session_shutdown` 与 `model_select` 均清理会话内状态与状态栏，并在思考档位仍为 `persistent` 时恢复为合法常规档位，不沿用历史记录中的 `persistent`，也不在切换模型时串档。默认关闭时，`before_agent_start`、`before_provider_request`、`model_select`、`session_start` 等高频钩子直接短路返回，不解析模型目录；仅在激活或执行命令校验时通过 `Endpoints.model()` 解析当前单个模型。压缩、分支摘要和错误报告摘要不经过 `before_provider_request` 且使用 `thinkingLevelMap.persistent` 的安全常规回退值，管理页 `testModel()` 使用不含 `persistent` 映射的 `toProviderModel()`，均不受 Persistent 模式污染。
 
 ## 测试
 
@@ -569,7 +570,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - `web.test.ts`：管理页的 token、Host 和 JSON 检查，CSP 只放行 import map 的哈希，页面脚本、样式和第三方模块的提供方式（不要 token、检查 Host、htm 是 ES 模块、其他路径 404），响应编号递增，各项操作（含“每系最新”的开关和刷新后的替换、状态里的 `updates`、`applyLatestOnce`、新建服务时保存 `latestPerFamily` 而编辑时忽略、`refresh` 带 `latestPerFamily: false` 时即使磁盘上开关开着也不替换，不传或为 `true` 时照旧替换，不是布尔值时返回 400；`setImageModel` 的添加、删除和空 ID），刷新时等待 models.dev 及其失败不算刷新失败，测试消息的思考档位校验和发送，写入 pi 默认模型时保留其他设置、取消默认时核对页面带的默认模型、拒绝写入损坏的 `settings.json`，以及版本比较和更新检查的缓存与失败处理。
 - `web-ui.test.ts`：管理页前端的 DOM 测试，在 happy-dom 里用 `startApp()` 启动页面，假的 `fetch` 按接口约定返回状态和 `X-Endpoints-Seq`。覆盖左栏的分组、默认选中的服务、`service` 网址参数和“有新版”角标；后台刷新时表单、密钥框和焦点保留，详情面板的生效参数跟着刷新；修改操作排队，先发后到的旧状态被丢弃、长时间刷新带回的新状态被采用，测试消息的结果只显示在发出时的模型上；冻结的显示；新版横幅的两个按钮、横幅的提交状态按服务区分、工具栏开关的位置和失败时拨回；刷新等此前排队的修改操作、同一服务的修改失败时取消刷新（取消时恢复被别的修改清掉的原错误，顶部已有更新的错误时保留更新的）、刷新请求里的 `latestPerFamily`（自动刷新没动过开关时不带；手动刷新在各来源之一为关时按关，包括写入失败后还没成功写入、复选框实际没勾选、按着指针时用键盘关掉开关后写入失败或复选框已卸载，以及按住“刷新目录”期间关闭失败、松开后的点击先于重画）、同一开关连续切换；按着指针时只推迟重画：成功回调和导航读最新状态、初始状态按编号采用、按 `pointerId` 跟踪和各种放行条件（含超时放行后换一个指针点击时松开即放行）、错误编号在响应到达时分配，以及同一次按下期间到达多个响应的组合时序；改名后的密钥草稿；服务表单和密钥草稿的保留范围、保存后按服务端的值重填，冻结范围在切换标签页时保留、离开服务时重置；添加服务时“每个系列只保留最新版”默认勾选并随请求发送；“图像模型”页的标签和数量、列表、添加和删除（添加失败时保留输入、切换标签页时保留、换服务后不带过去）；详情面板的 `aria-disabled` 星标和开关、Esc（含 `keyCode` 229）和未保存修改的确认、数字解析、提示区只显示最新内容、测试档位按最新 `levels` 校验、取消默认模型时的核对；以及 `parseCount()`、`versionOf()`、`prefixOf()`。界面上需要保留的其他行为列在 `test/web-ui-checklist.md`。
 - `index.test.ts`：插件入口的 `notify` 在没有界面时返回假、提示不记录，有界面时用 `warning` 提示并记录；pi-web-ui 的 headless 界面不提示也不记录；同一客户端里后加载的后台会话接管刷新时，提示显示在同一客户端的界面上（后台会话结束后也是），界面结束后不提示也不记录；两个独立客户端时后台会话不把提示投给别的客户端，插件实例自己能显示时用自己的会话；读不到 ModelRuntime 时退回到最近一个能显示的会话，没收到过 `session_start` 的实例不提示；注册时和本实例自己的会话显示了提示时都清扫整组失效的上下文；访问时抛错的失效上下文按没有界面处理；会话结束后不再用旧的界面；`/endpoints` 网址在有待处理的新版时带上第一个这样的服务名；打开浏览器的命令把带 `&` 的网址整个作为一个参数，Windows 上不经过 cmd。
-- `persistent.test.ts`：Astra 模型 ID 与支持条件正反向校验（路径前缀、版本 >= 6.3、旧版与非 Astra、协议、启用状态、目录 `persistent` 原值、手动禁用）；宿主未支持与支持原生 `persistent` 时的模型注册与 `refreshModels()`，确认不改 `PI_LEVELS`、普通 `max` 和管理页视图；单轮 24 小时时间预算、工具循环不重置、12 小时刷新边界、长休眠与时钟回拨；`applyPersistentPayload()` 稳定前缀保留、历史与末尾 `configuration_update` 对齐、模型/协议防误改；`/persistent` 命令（`on`、`off`、`status`、无参数、`help`、非法参数、补全）与原生档位协同（恢复原档或最高合法档位、手动切离即停）；切模型、切会话、退出、停用模型清理与多会话隔离。
+- `persistent.test.ts`：Astra 模型 ID 与支持条件正反向校验（路径前缀、版本 >= 6.3、旧版与非 Astra、协议、启用状态、目录来源 `baseUrl`、覆盖与运行期调用地址、目录 `persistent` 原值、手动禁用）；宿主未支持与支持原生 `persistent` 时的模型注册与 `refreshModels()`，确认原生映射使用安全常规回退值且不改 `PI_LEVELS`、普通 `max` 和管理页视图；单轮 24 小时时间预算、工具循环不重置、12 小时刷新边界、长休眠与时钟回拨；`applyPersistentPayload()` 稳定前缀保留、带 `configuration_update` 时保留顶层与历史更新、仅替换末尾当前项与模型/协议防误改；`/persistent` 命令（`on`、`off`、`status`、无参数、`help`、非法参数、补全）与原生档位协同（恢复原档或最高合法档位、手动切离即停）；切另一 Astra 模型、切会话、`session_start`（含 `reload`/`resume`/`fork`）、`session_shutdown`、停用模型清理、多会话隔离与默认关闭时零重解析。
 
 `test/helpers.ts` 提供临时的 pi 配置目录和只记录注册调用的假 `ExtensionAPI`。models.dev 的数据和下载状态（失败时间、错误原因）是模块级的，同一个测试文件里的用例共用，所以会用到它的测试文件在 `beforeEach` 里调用 `setModelsDevForTest(undefined)` 清空。
 

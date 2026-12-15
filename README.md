@@ -140,7 +140,7 @@ Anthropic Messages 协议的模型默认开启 `sendSessionAffinityHeaders`，�
 
 ## Persistent 模式
 
-对 pi-endpoints 当前启用、协议为 `openai-responses`、开启了思考调节、且服务端目录列出 `persistent` 的 GPT-6.3 及后续 Astra 模型（兼容路径前缀和日期、变体后缀），插件提供独立的 Persistent 模式，保留 `low` 到 `max` 的常规行为：
+对 pi-endpoints 当前启用、协议为 `openai-responses`、开启了思考调节、目录来源和实际调用地址与当前服务一致、且服务端目录列出 `persistent` 的 GPT-6.3 及后续 Astra 模型（兼容路径前缀和日期、变体后缀），插件提供独立的 Persistent 模式，保留 `low` 到 `max` 的常规行为：
 
 - `/persistent` 或 `/persistent status`：查看当前会话的 Persistent 状态。
 - `/persistent on`：为当前会话的当前模型开启 Persistent 模式。
@@ -149,9 +149,9 @@ Anthropic Messages 协议的模型默认开启 `sendSessionAffinityHeaders`，�
 
 主要行为与限制：
 
-- 默认关闭，仅作用于当前会话的当前服务和模型，不写入配置文件或会话历史。切换模型、切换会话、`/reload` 或退出 pi 时自动清理，不泄漏到其他会话、共享实例、压缩、分支摘要或管理页测试请求。
-- 开启后，请求发出前将 `reasoning.effort` 设为服务端目录列出的 `persistent` 值，并在请求末尾附加长任务指令、单轮用户任务 24 小时时间预算、UTC 截止时间和当前时间提示。工具调用循环不重置预算，距上次锚点满 12 小时后在下次模型请求时以当前时间重算一轮 24 小时截止时间；任务结束或用户中止后清理本轮预算，不会自动发消息续命或越过用户停止。
-- 若宿主 pi 原生支持 `thinkingLevelMap.persistent`，插件注册符合条件的 Astra 模型时自动提供原生 `persistent` 档位；通过 `/persistent on` 与原生选择保持一致，`/persistent off` 恢复到进入前的档位（或该模型合法的最高非 `persistent` 档位），手动切离原生 `persistent` 档位时立即停止。管理页不显示未支持的档位。
+- 默认关闭，仅作用于当前会话的当前服务和模型，不写入配置文件，也不沿用会话历史中的 `persistent`。切换模型、切换会话、`/reload` 或退出 pi 时自动清理并恢复常规思考档位，不泄漏到其他会话、共享实例、压缩、分支摘要或管理页测试请求。
+- 开启后，请求发出前将生效的思考强度设为服务端目录列出的 `persistent` 值（带 `configuration_update` 的请求保留顶层档位与历史更新、由末尾更新项传递 `persistent`，普通请求直接设置顶层 `reasoning.effort`），并在请求末尾附加长任务指令、单轮用户任务 24 小时时间预算、UTC 截止时间和当前时间提示。工具调用循环不重置预算，距上次锚点满 12 小时后在下次模型请求时以当前时间重算一轮 24 小时截止时间；任务结束或用户中止后清理本轮预算，不会自动发消息续命或越过用户停止。
+- 若宿主 pi 原生支持 `thinkingLevelMap.persistent`，插件注册符合条件的 Astra 模型时自动提供原生 `persistent` 档位，映射值使用普通合法档位（优先 `high`）作为未经过主对话请求钩子时的安全回退；通过 `/persistent on` 与原生选择保持一致，`/persistent off` 恢复到进入前的档位（或该模型合法的最高非 `persistent` 档位），手动切离原生 `persistent` 档位时立即停止。管理页不显示未支持的档位。
 
 ## 配置文件
 

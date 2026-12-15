@@ -29,7 +29,7 @@ import { replaceModels } from "./defaults.ts";
 import { type LatestResult, mayReplace, pickLatest, type Replacement } from "./family.ts";
 import { generateImages, IMAGE_API } from "./images.ts";
 import { hasModelsDevData, loadModelsDev, updateModelsDev } from "./modelsdev.ts";
-import { hostSupportsNativePersistent, PERSISTENT_LEVEL, persistentEffortForModel } from "./persistent.ts";
+import { hostSupportsNativePersistent, PERSISTENT_LEVEL, persistentEffortForModel, pickPersistentFallbackEffort } from "./persistent.ts";
 import {
 	isChatModel,
 	PI_LEVELS,
@@ -147,6 +147,16 @@ export class Endpoints {
 	models(name: string): ResolvedModel[] {
 		const service = this.service(name);
 		return service ? resolveService(service, this.cache[name]) : [];
+	}
+
+	/** 仅解析指定服务的单个模型，避免运行期单模型检查重解析整个目录。 */
+	model(name: string, id: string): ResolvedModel | undefined {
+		const service = this.service(name);
+		if (!service) return undefined;
+		const catalog = this.cache[name];
+		const entry = catalog?.models.find((item) => item.id === id);
+		if (entry) return resolveModel(service, entry, catalog);
+		return service.enabled.includes(id) ? resolveModel(service, { id }, catalog, catalog !== undefined) : undefined;
 	}
 
 	keySource(name: string): KeySource | undefined {
@@ -941,17 +951,17 @@ export function validateOverride(override: ModelOverride): void {
 
 /**
  * 交给 pi 的模型配置：请求头值转义成字面值；宿主支持原生 `persistent` 档位时，
- * 仅对满足 Persistent 支持条件的 Astra 模型补充 `thinkingLevelMap.persistent`，不影响管理页显示与固定 `PI_LEVELS`。
+ * 仅对满足 Persistent 支持条件的 Astra 模型补充 `thinkingLevelMap.persistent`，
+ * 映射值取安全的常规档位（优先 `high`）作为未经过主对话请求钩子时的回退，不影响管理页显示与固定 `PI_LEVELS`。
  */
 function toPiModel(service: ServiceConfig | undefined, model: ResolvedModel, catalog: Catalog | undefined) {
 	const config = toProviderModel(model);
 	config.headers = escapeHeaders(config.headers);
 	if (service && hostSupportsNativePersistent()) {
-		const effort = persistentEffortForModel(service, model, catalog);
-		if (effort) {
+		if (persistentEffortForModel(service, model, catalog)) {
 			config.thinkingLevelMap = {
 				...(config.thinkingLevelMap ?? {}),
-				[PERSISTENT_LEVEL]: effort,
+				[PERSISTENT_LEVEL]: pickPersistentFallbackEffort(config.thinkingLevelMap),
 			} as ThinkingLevelMap;
 		}
 	}

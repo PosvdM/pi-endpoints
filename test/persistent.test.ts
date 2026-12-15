@@ -16,6 +16,7 @@ import {
 	PERSISTENT_REFRESH_INTERVAL_MS,
 	PERSISTENT_STATUS_KEY,
 	PersistentTurnTracker,
+	pickPersistentFallbackEffort,
 	pickRestoreThinkingLevel,
 	registerPersistent,
 	setSupportedThinkingLevelsForTest,
@@ -106,7 +107,7 @@ function makeModel(provider: string, id: string, extra: Partial<Model<Api>> = {}
 		id,
 		name: id,
 		api: "openai-responses",
-		baseUrl: "https://cpa.test/v1",
+		baseUrl: `https://${provider}.test/v1`,
 		reasoning: true,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -320,6 +321,93 @@ describe("模型支持条件与 Astra ID 匹配", () => {
 			modelId: "gpt-6.4-astra",
 		});
 	});
+
+	it("校验目录缓存来源 baseUrl 与模型实际调用地址，拒绝旧缓存和指向其他地址的覆盖", async () => {
+		enableNativeHostProbe();
+		writeFixture(temp.dir, {
+			services: [
+				{
+					name: "changed",
+					displayName: "Changed",
+					baseUrl: "https://new-relay.test",
+					enabled: ["codex/gpt-6.3-astra"],
+					overrides: {},
+				},
+				{
+					name: "legacy",
+					displayName: "Legacy",
+					baseUrl: "https://legacy.test",
+					enabled: ["codex/gpt-6.3-astra"],
+					overrides: {},
+				},
+				{
+					name: "cpa",
+					displayName: "Magpie",
+					baseUrl: "https://cpa.test",
+					enabled: ["codex/gpt-6.3-astra", "codex/gpt-6.4-astra"],
+					overrides: {
+						"codex/gpt-6.3-astra": { baseUrl: "https://other.test/v1" },
+						"codex/gpt-6.4-astra": { baseUrl: "https://cpa.test/v1/" },
+					},
+				},
+			],
+			auth: { changed: { apiKey: "k1" }, legacy: { apiKey: "k2" }, cpa: { apiKey: "k3" } },
+			cache: {
+				changed: {
+					fetchedAt: 1,
+					codex: true,
+					baseUrl: "https://old-relay.test",
+					models: [{ id: "codex/gpt-6.3-astra", ownedBy: "codex", reasoningLevels: ASTRA_LEVELS }],
+				},
+				legacy: {
+					fetchedAt: 1,
+					codex: true,
+					models: [{ id: "codex/gpt-6.3-astra", ownedBy: "codex", reasoningLevels: ASTRA_LEVELS }],
+				},
+				cpa: {
+					fetchedAt: 1,
+					codex: true,
+					baseUrl: "https://cpa.test",
+					models: [
+						{ id: "codex/gpt-6.3-astra", ownedBy: "codex", reasoningLevels: ASTRA_LEVELS },
+						{ id: "codex/gpt-6.4-astra", ownedBy: "codex", reasoningLevels: ASTRA_LEVELS },
+					],
+				},
+			},
+		});
+
+		const { pi, providers } = fakePi();
+		const endpoints = new Endpoints(pi);
+		endpoints.registerAll();
+
+		// 目录缓存来源地址不一致或缺失时：注册期（含 refreshModels）不提供 persistent，运行期拒绝
+		const changedModel = providers.get("changed")?.models?.find((m) => m.id === "codex/gpt-6.3-astra") as any;
+		const legacyModel = providers.get("legacy")?.models?.find((m) => m.id === "codex/gpt-6.3-astra") as any;
+		expect(changedModel.thinkingLevelMap?.persistent).toBeUndefined();
+		expect(legacyModel.thinkingLevelMap?.persistent).toBeUndefined();
+		expect(checkPersistentSupport(endpoints, makeModel("changed", "codex/gpt-6.3-astra", { baseUrl: "https://new-relay.test/v1" })).supported).toBe(false);
+		expect(checkPersistentSupport(endpoints, makeModel("legacy", "codex/gpt-6.3-astra", { baseUrl: "https://legacy.test/v1" })).supported).toBe(false);
+
+		const changedRefreshed =
+			(await providers.get("changed")?.refreshModels?.({ allowNetwork: false, signal: new AbortController().signal } as never)) ?? [];
+		expect((changedRefreshed.find((m: any) => m.id === "codex/gpt-6.3-astra") as any)?.thinkingLevelMap?.persistent).toBeUndefined();
+
+		// override.baseUrl 指向其他服务端时拒绝；指向当前服务的标准 Responses 地址（含末尾斜杠）时允许
+		const otherAddrModel = providers.get("cpa")?.models?.find((m) => m.id === "codex/gpt-6.3-astra") as any;
+		const sameAddrModel = providers.get("cpa")?.models?.find((m) => m.id === "codex/gpt-6.4-astra") as any;
+		expect(otherAddrModel.thinkingLevelMap?.persistent).toBeUndefined();
+		expect(sameAddrModel.thinkingLevelMap?.persistent).toBe("high");
+		expect(checkPersistentSupport(endpoints, makeModel("cpa", "codex/gpt-6.3-astra", { baseUrl: "https://other.test/v1" })).supported).toBe(false);
+		expect(checkPersistentSupport(endpoints, makeModel("cpa", "codex/gpt-6.4-astra", { baseUrl: "https://cpa.test/v1/" })).supported).toBe(true);
+
+		const cpaRefreshed =
+			(await providers.get("cpa")?.refreshModels?.({ allowNetwork: false, signal: new AbortController().signal } as never)) ?? [];
+		expect((cpaRefreshed.find((m: any) => m.id === "codex/gpt-6.3-astra") as any)?.thinkingLevelMap?.persistent).toBeUndefined();
+		expect((cpaRefreshed.find((m: any) => m.id === "codex/gpt-6.4-astra") as any)?.thinkingLevelMap?.persistent).toBe("high");
+
+		// 运行期模型快照携带过期的其他 baseUrl 时也拒绝
+		expect(checkPersistentSupport(endpoints, makeModel("cpa", "codex/gpt-6.4-astra", { baseUrl: "https://stale.test/v1" })).supported).toBe(false);
+	});
 });
 
 describe("模型注册与原生 persistent 档位探测", () => {
@@ -377,7 +465,8 @@ describe("模型注册与原生 persistent 档位探测", () => {
 		const models = providers.get("cpa")?.models ?? [];
 		const byId = (id: string) => models.find((m) => m.id === id) as any;
 
-		expect(byId("codex/gpt-6.3-astra").thinkingLevelMap.persistent).toBe("persistent");
+		// 原生映射值使用普通合法档位（优先 high）作为未经过主对话钩子请求的安全回退，不直接写 persistent
+		expect(byId("codex/gpt-6.3-astra").thinkingLevelMap.persistent).toBe("high");
 		expect(byId("codex/gpt-6.3-astra").thinkingLevelMap.max).toBe("max");
 		expect(byId("codex/gpt-6.2-sol").thinkingLevelMap.persistent).toBeUndefined();
 		expect(byId("codex/gpt-6.2-astra").thinkingLevelMap.persistent).toBeUndefined();
@@ -394,12 +483,20 @@ describe("模型注册与原生 persistent 档位探测", () => {
 			"max",
 		]);
 
-		// refreshModels 返回的列表同样只给合规 Astra 带上 persistent
+		// refreshModels 返回的列表同样只给合规 Astra 带上安全回退映射
 		const refreshed = (await providers.get("cpa")?.refreshModels?.({ allowNetwork: false, signal: new AbortController().signal } as never)) ?? [];
 		const refreshedAstra = refreshed.find((m: any) => m.id === "codex/gpt-6.3-astra") as any;
 		const refreshedSol = refreshed.find((m: any) => m.id === "codex/gpt-6.2-sol") as any;
-		expect(refreshedAstra.thinkingLevelMap.persistent).toBe("persistent");
+		expect(refreshedAstra.thinkingLevelMap.persistent).toBe("high");
 		expect(refreshedSol.thinkingLevelMap.persistent).toBeUndefined();
+	});
+
+	it("pickPersistentFallbackEffort 优先选择 high，不支持 high 时退到其他合法普通档位且不返回 persistent", () => {
+		expect(pickPersistentFallbackEffort({ low: "low", medium: "medium", high: "high", max: "max" })).toBe("high");
+		expect(pickPersistentFallbackEffort({ off: null, minimal: null, low: null, medium: "medium", high: null, max: "max" })).toBe("medium");
+		expect(pickPersistentFallbackEffort({ off: null, minimal: null, low: null, medium: null, high: null, xhigh: "xhigh", max: "max" })).toBe("xhigh");
+		expect(pickPersistentFallbackEffort({ off: null, minimal: null, low: null, medium: null, high: null, max: "max" })).toBe("max");
+		expect(pickPersistentFallbackEffort(undefined)).toBe("high");
 	});
 });
 
@@ -496,7 +593,7 @@ describe("时间预算、12 小时刷新与请求体改造", () => {
 				{ type: "configuration_update", reasoning: { effort: "high" } },
 				{ type: "message", role: "assistant", content: "ok" },
 				{ role: "user", content: "turn 2" },
-				{ type: "configuration_update", reasoning: { effort: "max" } },
+				{ type: "configuration_update", reasoning: { effort: "max" }, extra: "keep" },
 			],
 		};
 		const midOut = applyPersistentPayload(midConvo, {
@@ -505,18 +602,69 @@ describe("时间预算、12 小时刷新与请求体改造", () => {
 			developerRole: "developer",
 			developerText,
 		}) as any;
-		expect(midOut.reasoning).toEqual({ effort: "persistent", summary: "auto" });
+		// 保留 Pi 顶层 reasoning.effort="medium" 以维持前缀缓存，不覆盖为 persistent
+		expect(midOut.reasoning).toEqual({ effort: "medium", summary: "auto" });
 		expect(midOut.input[0]).toEqual(midConvo.input[0]);
 		// 历史 configuration_update 原样保留在原位
 		expect(midOut.input[2]).toEqual({ type: "configuration_update", reasoning: { effort: "high" } });
-		// 末尾先是尾部 developer 提示，再是一致的 configuration_update=persistent
+		// 末尾先是尾部 developer 提示，再是生效的 configuration_update=persistent（保留其他字段）
 		expect(midOut.input[midOut.input.length - 2]).toEqual({ role: "developer", content: developerText });
 		expect(midOut.input[midOut.input.length - 1]).toEqual({
 			type: "configuration_update",
 			reasoning: { effort: "persistent" },
+			extra: "keep",
+		});
+		// 原对象与历史项未被就地修改
+		expect((midConvo.input[5] as any).reasoning.effort).toBe("max");
+
+		// 3. 仅有历史 configuration_update（末尾无当前项）或末尾有相邻两条更新时，不覆盖历史配置
+		const historyOnly = {
+			model: "codex/gpt-6.3-astra",
+			reasoning: { effort: "medium", summary: "auto" },
+			input: [
+				{ role: "developer", content: "base system prompt" },
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+				{ role: "user", content: "turn 2" },
+			],
+		};
+		const historyOnlyOut = applyPersistentPayload(historyOnly, {
+			expectedModelId: "codex/gpt-6.3-astra",
+			effort: "persistent",
+			developerRole: "developer",
+			developerText,
+		}) as any;
+		expect(historyOnlyOut.reasoning).toEqual({ effort: "medium", summary: "auto" });
+		expect(historyOnlyOut.input[1]).toEqual({ type: "configuration_update", reasoning: { effort: "low" } });
+		expect(historyOnlyOut.input[historyOnlyOut.input.length - 2]).toEqual({ role: "developer", content: developerText });
+		expect(historyOnlyOut.input[historyOnlyOut.input.length - 1]).toEqual({
+			type: "configuration_update",
+			reasoning: { effort: "persistent" },
 		});
 
-		// 3. 模型不匹配或非 Responses 请求体时不修改
+		const adjacentUpdates = {
+			model: "codex/gpt-6.3-astra",
+			reasoning: { effort: "medium", summary: "auto" },
+			input: [
+				{ role: "developer", content: "base system prompt" },
+				{ type: "configuration_update", reasoning: { effort: "low" } },
+				{ type: "configuration_update", reasoning: { effort: "high" } },
+			],
+		};
+		const adjacentOut = applyPersistentPayload(adjacentUpdates, {
+			expectedModelId: "codex/gpt-6.3-astra",
+			effort: "persistent",
+			developerRole: "developer",
+			developerText,
+		}) as any;
+		expect(adjacentOut.reasoning).toEqual({ effort: "medium", summary: "auto" });
+		// 仅替换最后一条，不误删前一条历史更新
+		expect(adjacentOut.input[1]).toEqual({ type: "configuration_update", reasoning: { effort: "low" } });
+		expect(adjacentOut.input[adjacentOut.input.length - 1]).toEqual({
+			type: "configuration_update",
+			reasoning: { effort: "persistent" },
+		});
+
+		// 4. 模型不匹配或非 Responses 请求体时不修改
 		expect(
 			applyPersistentPayload(
 				{ ...plain, model: "codex/gpt-6.2-sol" },
@@ -667,9 +815,13 @@ describe("原生 persistent 思考档位与命令协同（Keel 宿主）", () =>
 		expect(h.getThinkingLevel()).toBe("persistent");
 		expect(h.ctx.ui.setStatus).toHaveBeenLastCalledWith(PERSISTENT_STATUS_KEY, PERSISTENT_LEVEL);
 
+		// 开启后请求中，模型自带的安全映射是 high（未经过 before_provider_request 的摘要请求拿到 high），
+		// 主对话请求经过 before_provider_request 后被改写为目录里的 persistent
+		const registeredAstra = h.providers.get("cpa")?.models?.find((m) => m.id === "codex/gpt-6.3-astra") as any;
+		expect(registeredAstra.thinkingLevelMap.persistent).toBe("high");
 		const payload = {
 			model: "codex/gpt-6.3-astra",
-			reasoning: { effort: "persistent", summary: "auto" },
+			reasoning: { effort: registeredAstra.thinkingLevelMap.persistent, summary: "auto" },
 			input: [{ role: "developer", content: "sys" }, { role: "user", content: "work" }],
 		};
 		h.emit("before_agent_start", { type: "before_agent_start", messageType: "user" });
@@ -712,12 +864,98 @@ describe("原生 persistent 思考档位与命令协同（Keel 宿主）", () =>
 		await h.runCommand("off");
 		expect(h.getThinkingLevel()).toBe("medium");
 
-		// 会话恢复直接处于原生 persistent（无原档记录）时，/persistent off 回退到合法最高档 max
+		// 无原档记录时（直接处于 persistent），/persistent off 回退到合法最高档 max
 		const h2 = createHarness({ now: () => clock, initialLevel: "persistent", nativeHost: true });
-		h2.emit("session_start", { type: "session_start", reason: "resume" });
 		await h2.runCommand("off");
 		expect(h2.getThinkingLevel()).toBe("max");
 		expect(h2.ctx.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining("max"), "info");
+	});
+
+	it("原生 persistent 在切换另一 Astra 模型、session_start（含 reload/resume/fork）和 session_shutdown 时自动清除并恢复常规档位", async () => {
+		enableNativeHostProbe();
+		const h = createHarness({ initialLevel: "high", nativeHost: true });
+
+		// 1. 开启原生 persistent 后，切到另一个同样支持 persistent 的 Astra 模型（模拟宿主未重置档位）
+		await h.runCommand("on");
+		expect(h.getThinkingLevel()).toBe("persistent");
+		const altRegistered = h.providers.get("alt")?.models?.find((m) => m.id === "gpt-6.4-astra") as any;
+		const altAstra = makeModel("alt", "gpt-6.4-astra", { thinkingLevelMap: altRegistered.thinkingLevelMap });
+		h.ctx.model = altAstra;
+		h.emit("model_select", {
+			type: "model_select",
+			model: altAstra,
+			previousModel: makeModel("cpa", "codex/gpt-6.3-astra"),
+			source: "set",
+		});
+		expect(h.getThinkingLevel()).toBe("high");
+		expect(h.ctx.ui.setStatus).toHaveBeenLastCalledWith(PERSISTENT_STATUS_KEY, undefined);
+		expect(
+			h.emit("before_provider_request", {
+				type: "before_provider_request",
+				payload: { model: "gpt-6.4-astra", reasoning: { effort: "high" }, input: [{ role: "user", content: "hi" }] },
+			}),
+		).toBeUndefined();
+
+		// 2. session_shutdown（退出 / reload / new / resume / fork）恢复到进入前的常规档位
+		h.setHostThinkingLevel("medium");
+		await h.runCommand("on");
+		expect(h.getThinkingLevel()).toBe("persistent");
+		h.emit("session_shutdown", { type: "session_shutdown", reason: "quit" });
+		expect(h.getThinkingLevel()).toBe("medium");
+		expect(h.ctx.ui.setStatus).toHaveBeenLastCalledWith(PERSISTENT_STATUS_KEY, undefined);
+
+		// 3. session_start（startup / reload / new / resume / fork）收到历史遗留的 persistent 时自动退回常规档位，不沿用
+		for (const reason of ["startup", "reload", "new", "resume", "fork"] as const) {
+			const hHist = createHarness({ initialLevel: "persistent", nativeHost: true });
+			hHist.emit("session_start", { type: "session_start", reason });
+			expect(hHist.getThinkingLevel()).toBe("max");
+			expect(
+				hHist.emit("before_provider_request", {
+					type: "before_provider_request",
+					payload: { model: "codex/gpt-6.3-astra", reasoning: { effort: "max" }, input: [{ role: "user", content: "hi" }] },
+				}),
+			).toBeUndefined();
+		}
+
+		// 4. 运行期间停用模型后，尝试原生切入 persistent 会被立即退回原常规档位
+		const hGuard = createHarness({ initialLevel: "high", nativeHost: true });
+		hGuard.endpoints.setEnabled("cpa", "codex/gpt-6.3-astra", false);
+		hGuard.setHostThinkingLevel("persistent");
+		expect(hGuard.getThinkingLevel()).toBe("high");
+		expect(
+			hGuard.emit("before_provider_request", {
+				type: "before_provider_request",
+				payload: { model: "codex/gpt-6.3-astra", reasoning: { effort: "high" }, input: [{ role: "user", content: "hi" }] },
+			}),
+		).toBeUndefined();
+	});
+
+	it("默认关闭时高频钩子直接短路，不重解析全部模型；开启后仅按单模型解析", async () => {
+		const h = createHarness();
+		const modelsSpy = vi.spyOn(h.endpoints, "models");
+		const modelSpy = vi.spyOn(h.endpoints, "model");
+		const payload = {
+			model: "codex/gpt-6.3-astra",
+			reasoning: { effort: "max" },
+			input: [{ role: "developer", content: "sys" }, { role: "user", content: "hi" }],
+		};
+
+		// 默认关闭时各高频事件零解析
+		h.emit("session_start", { type: "session_start", reason: "startup" });
+		h.emit("model_select", { type: "model_select", model: h.ctx.model, previousModel: undefined, source: "set" });
+		h.setHostThinkingLevel("high");
+		h.setHostThinkingLevel("max");
+		h.emit("before_agent_start", { type: "before_agent_start", messageType: "user" });
+		expect(h.emit("before_provider_request", { type: "before_provider_request", payload })).toBeUndefined();
+		expect(modelsSpy).not.toHaveBeenCalled();
+		expect(modelSpy).not.toHaveBeenCalled();
+
+		// 开启后只走单模型解析，仍不触发全量 endpoints.models()
+		await h.runCommand("on");
+		h.emit("before_agent_start", { type: "before_agent_start", messageType: "user" });
+		expect(h.emit("before_provider_request", { type: "before_provider_request", payload })).toBeDefined();
+		expect(modelsSpy).not.toHaveBeenCalled();
+		expect(modelSpy).toHaveBeenCalled();
 	});
 
 	it("pickRestoreThinkingLevel 优先恢复合法原档，否则挑选模型合法最高非 persistent 档位", () => {

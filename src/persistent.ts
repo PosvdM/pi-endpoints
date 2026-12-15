@@ -1,9 +1,9 @@
-import { type Api, getSupportedThinkingLevels, type Model, type ThinkingLevel } from "@earendil-works/pi-ai";
+import { type Api, getSupportedThinkingLevels, type Model, type ThinkingLevel, type ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Catalog, CatalogModel } from "./catalog.ts";
-import type { ServiceConfig } from "./config.ts";
+import { normalizeRoot, type ServiceConfig } from "./config.ts";
 import type { Endpoints } from "./endpoints.ts";
-import { isChatModel, type ResolvedModel } from "./resolve.ts";
+import { baseUrlFor, isChatModel, type ResolvedModel } from "./resolve.ts";
 
 /** 原生思考档位名与服务端目录里用于标识 Persistent 模式的档位名。 */
 export const PERSISTENT_LEVEL = "persistent";
@@ -20,8 +20,12 @@ export const PERSISTENT_STATUS_KEY = "pi-endpoints-persistent";
 /** 退出原生 persistent 档位且没有可恢复原档时，按从高到低挑选合法的非 persistent 档位。 */
 const FALLBACK_RESTORE_LEVELS = ["max", "xhigh", "high", "medium", "low", "minimal", "off"] as const;
 
+/** 原生 `thinkingLevelMap.persistent` 的安全常规回退顺序（优先 `high`）。 */
+const FALLBACK_NATIVE_MAP_LEVELS = ["high", "medium", "xhigh", "max", "low", "minimal"] as const;
+
 const FIXED_LEVEL_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/i;
 const ASTRA_MODEL = /^gpt-(\d+(?:\.\d+)*)-astra(?:$|-)/i;
+const HTTP_URL = /^https?:\/\/./i;
 
 /** Persistent 模式随请求附带的长任务指令，不包含宿主未提供的外部时钟工具名。 */
 export const PERSISTENT_INSTRUCTIONS = [
@@ -54,7 +58,13 @@ export interface PersistentTurnSnapshot {
 }
 
 type SupportedLevelsFn = (model: Model<Api>) => readonly string[];
-type ModelRef = Pick<Model<Api>, "provider" | "id"> & { api?: string; compat?: unknown; reasoning?: boolean; thinkingLevelMap?: unknown };
+type ModelRef = Pick<Model<Api>, "provider" | "id"> & {
+	api?: string;
+	baseUrl?: string;
+	compat?: unknown;
+	reasoning?: boolean;
+	thinkingLevelMap?: unknown;
+};
 
 let getSupportedLevelsImpl: SupportedLevelsFn = getSupportedThinkingLevels as SupportedLevelsFn;
 
@@ -65,8 +75,25 @@ export function setSupportedThinkingLevelsForTest(fn: SupportedLevelsFn | undefi
 
 const NATIVE_PERSISTENT_PROBE = {
 	reasoning: true,
-	thinkingLevelMap: { [PERSISTENT_LEVEL]: PERSISTENT_LEVEL },
+	thinkingLevelMap: { [PERSISTENT_LEVEL]: "high" },
 } as unknown as Model<Api>;
+
+/**
+ * 为原生 `thinkingLevelMap.persistent` 选择安全的常规回退值（优先 `high`）。
+ * 未经过主对话 `before_provider_request` 钩子的请求（如压缩、分支摘要）直接使用该值，避免误发 `effort=persistent`。
+ */
+export function pickPersistentFallbackEffort(map: ThinkingLevelMap | undefined): string {
+	for (const level of FALLBACK_NATIVE_MAP_LEVELS) {
+		const mapped = map?.[level];
+		if (typeof mapped === "string") {
+			const trimmed = mapped.trim();
+			if (trimmed && trimmed.toLowerCase() !== PERSISTENT_LEVEL) return trimmed;
+		} else if (mapped === undefined && level !== "xhigh" && level !== "max") {
+			return level;
+		}
+	}
+	return "high";
+}
 
 /** 探测当前宿主 pi 是否对带 `thinkingLevelMap.persistent` 的模型提供原生 `persistent` 档位。 */
 export function hostSupportsNativePersistent(): boolean {
@@ -133,9 +160,29 @@ function manualPersistentDisabled(service: ServiceConfig, modelId: string): bool
 	return map?.[PERSISTENT_LEVEL] === null;
 }
 
+function trimTrailingSlashes(url: string): string {
+	return url.trim().replace(/\/+$/, "");
+}
+
+/** 校验目录缓存明确来自当前服务根地址，排除缺少 `baseUrl` 的旧缓存或已换地址的旧缓存。 */
+function catalogMatchesService(service: ServiceConfig, catalog: Catalog | undefined): catalog is Catalog {
+	const serviceRoot = normalizeRoot(service.baseUrl);
+	if (!HTTP_URL.test(serviceRoot) || !catalog?.baseUrl) return false;
+	return normalizeRoot(catalog.baseUrl) === serviceRoot;
+}
+
+/** 校验模型实际调用地址与当前服务的 `openai-responses` 地址一致，防止手动覆写到其他地址时沿用原服务目录声明。 */
+function responsesBaseUrlMatches(service: ServiceConfig, actualBaseUrl: string | undefined): boolean {
+	if (!actualBaseUrl) return false;
+	const serviceRoot = normalizeRoot(service.baseUrl);
+	if (!HTTP_URL.test(serviceRoot)) return false;
+	return trimTrailingSlashes(actualBaseUrl) === baseUrlFor(serviceRoot, "openai-responses");
+}
+
 /**
  * 注册模型和运行期共用的支持条件判断：仅允许 pi-endpoints 已启用、协议为 openai-responses、
- * 开启了思考调节、未被手动禁用 persistent、且服务端目录明确列出 persistent 的 GPT-6.3 及后续 Astra。
+ * 开启了思考调节、未被手动禁用 persistent、目录来源与实际调用地址均匹配当前服务、
+ * 且服务端目录明确列出 persistent 的 GPT-6.3 及后续 Astra。
  */
 export function persistentEffortForModel(
 	service: ServiceConfig,
@@ -149,7 +196,9 @@ export function persistentEffortForModel(
 	if (!isAstraPersistentModelId(resolved.id)) return undefined;
 	if (!resolved.reasoning.value) return undefined;
 	if (manualPersistentDisabled(service, resolved.id)) return undefined;
-	const catalogModel = catalog?.models.find((item) => item.id === resolved.id);
+	if (!catalogMatchesService(service, catalog)) return undefined;
+	if (!responsesBaseUrlMatches(service, resolved.baseUrl.value)) return undefined;
+	const catalogModel = catalog.models.find((item) => item.id === resolved.id);
 	return catalogPersistentEffort(catalogModel);
 }
 
@@ -162,7 +211,7 @@ export function checkPersistentSupport(endpoints: Endpoints, model: ModelRef | u
 	if (!service.enabled.includes(model.id)) return { supported: false, reason: `模型 ${model.id} 未在 pi-endpoints 中启用` };
 	if (!endpoints.apiKey(service.name)) return { supported: false, reason: `服务 ${service.name} 尚未设置密钥` };
 
-	const resolved = endpoints.models(service.name).find((item) => item.id === model.id);
+	const resolved = endpoints.model(service.name, model.id);
 	if (!resolved || !isChatModel(resolved)) return { supported: false, reason: `模型 ${model.id} 不是可用的对话模型` };
 
 	const effectiveApi = model.api ?? resolved.api.value;
@@ -179,7 +228,15 @@ export function checkPersistentSupport(endpoints: Endpoints, model: ModelRef | u
 		return { supported: false, reason: `模型 ${model.id} 在手动配置中禁用了 persistent 档位` };
 	}
 
-	const catalogModel = endpoints.catalog(service.name)?.models.find((item) => item.id === model.id);
+	const catalog = endpoints.catalog(service.name);
+	if (!catalogMatchesService(service, catalog)) {
+		return { supported: false, reason: `服务 ${service.name} 的目录缓存与当前服务地址不一致，请刷新目录` };
+	}
+	if (!responsesBaseUrlMatches(service, resolved.baseUrl.value) || (model.baseUrl !== undefined && !responsesBaseUrlMatches(service, model.baseUrl))) {
+		return { supported: false, reason: `模型 ${model.id} 的调用地址与服务 ${service.name} 不一致，无法确认服务端支持 persistent` };
+	}
+
+	const catalogModel = catalog.models.find((item) => item.id === model.id);
 	const effort = catalogPersistentEffort(catalogModel);
 	if (!effort) {
 		return { supported: false, reason: `服务 ${service.name} 的目录未列出 ${model.id} 的 persistent 思考档位` };
@@ -251,8 +308,10 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * 在 OpenAI Responses 请求体真正发出前应用 Persistent 参数与尾部时间指令。
- * - 只改顶层 `reasoning.effort` 与 `include`，不修改原 `input[0]` 或历史消息，避免破坏稳定前缀缓存。
- * - 移除 `input` 中的 `configuration_update` 项，避免 `supportsMidConvoEffort` 将思考档位覆盖回普通档位或产生冲突。
+ * - 不修改原 `input[0]` 或任何历史消息，避免破坏稳定前缀缓存。
+ * - 若请求已使用 `configuration_update`（例如 `supportsMidConvoEffort` 路径），保留 Pi 的顶层 `reasoning.effort`
+ *   和全部历史 `configuration_update`，仅在尾部提示后由末尾 `configuration_update` 传递当前生效的 `effort`。
+ * - 普通路径（无 `configuration_update`）直接设置顶层 `reasoning.effort`，并确保 `include` 含 `reasoning.encrypted_content`。
  * - 追加尾部 `developer`（或 `system`）消息，不写入会话历史，关闭后无残留。
  */
 export function applyPersistentPayload(
@@ -269,31 +328,32 @@ export function applyPersistentPayload(
 	if (!Array.isArray(payload.input)) return undefined;
 
 	const existingReasoning = isPlainObject(payload.reasoning) ? payload.reasoning : undefined;
-	const reasoning = {
-		...existingReasoning,
-		effort: options.effort,
-		summary: existingReasoning?.summary ?? "auto",
-	};
-
 	const existingInclude = Array.isArray(payload.include) ? payload.include : [];
 	const include = existingInclude.includes("reasoning.encrypted_content")
 		? existingInclude
 		: [...existingInclude, "reasoning.encrypted_content"];
 
-	// 保留历史消息中的 configuration_update（维持稳定前缀缓存）；
-	// 仅剥离末尾属于当前请求的 configuration_update，并在原请求带 configuration_update 时于末尾补一条一致的 effort，
-	// 避免顶层 reasoning.effort=persistent 与历史/当前 configuration_update 冲突。
+	// 仅识别并替换最后一条属于当前请求的 configuration_update，历史 configuration_update 原样保留在原位。
 	const baseInput = payload.input.slice();
 	let trailingConfigUpdate: Record<string, unknown> | undefined;
-	while (baseInput.length > 0) {
-		const last = baseInput[baseInput.length - 1];
-		if (isPlainObject(last) && last.type === "configuration_update") {
-			trailingConfigUpdate = baseInput.pop() as Record<string, unknown>;
-		} else {
-			break;
-		}
+	const last = baseInput[baseInput.length - 1];
+	if (isPlainObject(last) && last.type === "configuration_update") {
+		trailingConfigUpdate = baseInput.pop() as Record<string, unknown>;
 	}
 	const hasHistoricalConfigUpdate = baseInput.some((item) => isPlainObject(item) && item.type === "configuration_update");
+	const usesConfigUpdate = trailingConfigUpdate !== undefined || hasHistoricalConfigUpdate;
+
+	const reasoning = usesConfigUpdate
+		? {
+				...existingReasoning,
+				summary: existingReasoning?.summary ?? "auto",
+			}
+		: {
+				...existingReasoning,
+				effort: options.effort,
+				summary: existingReasoning?.summary ?? "auto",
+			};
+
 	const input: unknown[] = [
 		...baseInput,
 		{
@@ -301,7 +361,7 @@ export function applyPersistentPayload(
 			content: options.developerText,
 		},
 	];
-	if (trailingConfigUpdate || hasHistoricalConfigUpdate) {
+	if (usesConfigUpdate) {
 		const existingUpdateReasoning = isPlainObject(trailingConfigUpdate?.reasoning)
 			? (trailingConfigUpdate.reasoning as Record<string, unknown>)
 			: undefined;
@@ -338,6 +398,14 @@ function getThinkingLevelSafe(pi: ExtensionAPI): string | undefined {
 		return pi.getThinkingLevel?.() as string | undefined;
 	} catch {
 		return undefined;
+	}
+}
+
+function setThinkingLevelSafe(pi: ExtensionAPI, level: string): void {
+	try {
+		pi.setThinkingLevel?.(level as ThinkingLevel);
+	} catch {
+		// 忽略失效上下文或不支持修改思考档位的环境。
 	}
 }
 
@@ -381,14 +449,44 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 	const turn = new PersistentTurnTracker();
 	/** 仅在未走原生 `persistent` 档位时使用的会话内目标（服务名 + 模型 ID）。 */
 	let commandTarget: { provider: string; id: string } | undefined;
-	/** 切入原生 `persistent` 档位前的思考档位，用于 `/persistent off` 恢复。 */
+	/** 切入原生 `persistent` 档位前的思考档位，用于 `/persistent off` 与自动清理时恢复。 */
 	let previousThinkingLevel: string | undefined;
+	/** 记录当前是否向状态栏写入了 `persistent`，用于默认关闭时的 O(1) 短路。 */
+	let statusShown = false;
+
+	const syncStatus = (ctx: ExtensionContext | undefined, active: boolean): void => {
+		if (!active && !statusShown) return;
+		statusShown = active;
+		setStatusSafe(ctx, active ? PERSISTENT_LEVEL : undefined);
+	};
 
 	const clearAll = (ctx?: ExtensionContext): void => {
 		commandTarget = undefined;
 		previousThinkingLevel = undefined;
 		turn.reset();
-		setStatusSafe(ctx, undefined);
+		syncStatus(ctx, false);
+	};
+
+	const leaveNativePersistent = (
+		ctx: ExtensionContext | undefined,
+		model: ModelRef | undefined,
+		preferred?: string,
+	): string | undefined => {
+		if (getThinkingLevelSafe(pi) !== PERSISTENT_LEVEL) return undefined;
+		const restore = pickRestoreThinkingLevel(preferred ?? previousThinkingLevel, supportedThinkingLevelsOf(model));
+		clearAll(ctx);
+		setThinkingLevelSafe(pi, restore);
+		return restore;
+	};
+
+	const hasActiveIntent = (model: ModelRef | undefined, thinkingLevelOverride?: string): boolean => {
+		const level = thinkingLevelOverride ?? getThinkingLevelSafe(pi);
+		if (level === PERSISTENT_LEVEL) return true;
+		if (!commandTarget) return false;
+		if (model && commandTarget.provider === model.provider && commandTarget.id === model.id) return true;
+		commandTarget = undefined;
+		turn.reset();
+		return false;
 	};
 
 	const resolveActive = (model: ModelRef | undefined, thinkingLevelOverride?: string): ActiveResolution => {
@@ -410,19 +508,23 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 		return { active: false, mode: undefined, support };
 	};
 
-	const syncStatus = (ctx: ExtensionContext | undefined, active: boolean): void => {
-		setStatusSafe(ctx, active ? PERSISTENT_LEVEL : undefined);
-	};
-
 	pi.on("session_start", (_event, ctx) => {
-		commandTarget = undefined;
-		previousThinkingLevel = undefined;
-		turn.reset();
-		syncStatus(ctx, resolveActive(ctx.model).active);
+		// 启动、重载、新建、恢复或分支会话都不沿用历史里的 persistent，统一清理并退回合法常规档位。
+		const hadPersistentLevel = getThinkingLevelSafe(pi) === PERSISTENT_LEVEL;
+		clearAll(ctx);
+		setStatusSafe(ctx, undefined);
+		if (hadPersistentLevel) {
+			setThinkingLevelSafe(pi, pickRestoreThinkingLevel(undefined, supportedThinkingLevelsOf(ctx.model)));
+		}
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		clearAll(ctx);
+		const prev = previousThinkingLevel;
+		if (getThinkingLevelSafe(pi) === PERSISTENT_LEVEL) {
+			leaveNativePersistent(ctx, ctx.model, prev);
+		} else {
+			clearAll(ctx);
+		}
 	});
 
 	pi.on("session_tree", () => {
@@ -430,10 +532,12 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 	});
 
 	pi.on("model_select", (event, ctx) => {
-		commandTarget = undefined;
-		previousThinkingLevel = undefined;
-		turn.reset();
-		syncStatus(ctx, resolveActive(event.model).active);
+		const prev = previousThinkingLevel;
+		if (getThinkingLevelSafe(pi) === PERSISTENT_LEVEL) {
+			leaveNativePersistent(ctx, event.model, prev);
+		} else {
+			clearAll(ctx);
+		}
 	});
 
 	pi.on("thinking_level_select", (event, ctx) => {
@@ -441,7 +545,13 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 		const previousLevel = event.previousLevel as string;
 		if (level === PERSISTENT_LEVEL) {
 			if (previousLevel && previousLevel !== PERSISTENT_LEVEL) previousThinkingLevel = previousLevel;
-			syncStatus(ctx, resolveActive(ctx.model, level).active);
+			const state = resolveActive(ctx.model, level);
+			if (state.active) {
+				commandTarget = undefined;
+				syncStatus(ctx, true);
+			} else {
+				leaveNativePersistent(ctx, ctx.model, previousLevel);
+			}
 			return;
 		}
 		if (previousLevel === PERSISTENT_LEVEL) {
@@ -450,6 +560,11 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
+		if (!hasActiveIntent(ctx.model)) {
+			if (turn.current()) turn.reset();
+			syncStatus(ctx, false);
+			return;
+		}
 		const state = resolveActive(ctx.model);
 		syncStatus(ctx, state.active);
 		if (!state.active) {
@@ -463,6 +578,10 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 	});
 
 	pi.on("before_provider_request", (event, ctx) => {
+		if (!hasActiveIntent(ctx.model)) {
+			syncStatus(ctx, false);
+			return undefined;
+		}
 		const state = resolveActive(ctx.model);
 		syncStatus(ctx, state.active);
 		if (!state.active || !ctx.model) return undefined;
@@ -515,7 +634,7 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 					}
 					const saved = currentLevel && currentLevel !== PERSISTENT_LEVEL ? currentLevel : previousThinkingLevel;
 					previousThinkingLevel = saved;
-					pi.setThinkingLevel(PERSISTENT_LEVEL as ThinkingLevel);
+					setThinkingLevelSafe(pi, PERSISTENT_LEVEL);
 					if (getThinkingLevelSafe(pi) === PERSISTENT_LEVEL) {
 						commandTarget = undefined;
 						syncStatus(ctx, true);
@@ -544,12 +663,9 @@ export function registerPersistent(pi: ExtensionAPI, endpoints: Endpoints, optio
 				return;
 			}
 			if (sub === "off") {
-				const currentLevel = getThinkingLevelSafe(pi);
-				if (currentLevel === PERSISTENT_LEVEL) {
-					const restore = pickRestoreThinkingLevel(previousThinkingLevel, supportedThinkingLevelsOf(ctx.model));
-					clearAll(ctx);
-					pi.setThinkingLevel(restore as ThinkingLevel);
-					notifySafe(ctx, `已关闭 Persistent 模式，思考档位已恢复为 ${restore}。`, "info");
+				const restored = leaveNativePersistent(ctx, ctx.model);
+				if (restored) {
+					notifySafe(ctx, `已关闭 Persistent 模式，思考档位已恢复为 ${restored}。`, "info");
 					return;
 				}
 				if (commandTarget) {
