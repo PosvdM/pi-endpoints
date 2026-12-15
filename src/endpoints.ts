@@ -1,4 +1,4 @@
-import type { Model } from "@earendil-works/pi-ai";
+import type { Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { streamSimpleAnthropic } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { withBetas } from "./betas.ts";
@@ -29,6 +29,7 @@ import { replaceModels } from "./defaults.ts";
 import { type LatestResult, mayReplace, pickLatest, type Replacement } from "./family.ts";
 import { generateImages, IMAGE_API } from "./images.ts";
 import { hasModelsDevData, loadModelsDev, updateModelsDev } from "./modelsdev.ts";
+import { hostSupportsNativePersistent, PERSISTENT_LEVEL, persistentEffortForModel, pickPersistentFallbackEffort } from "./persistent.ts";
 import {
 	isChatModel,
 	PI_LEVELS,
@@ -148,6 +149,16 @@ export class Endpoints {
 		return service ? resolveService(service, this.cache[name]) : [];
 	}
 
+	/** 仅解析指定服务的单个模型，避免运行期单模型检查重解析整个目录。 */
+	model(name: string, id: string): ResolvedModel | undefined {
+		const service = this.service(name);
+		if (!service) return undefined;
+		const catalog = this.cache[name];
+		const entry = catalog?.models.find((item) => item.id === id);
+		if (entry) return resolveModel(service, entry, catalog);
+		return service.enabled.includes(id) ? resolveModel(service, { id }, catalog, catalog !== undefined) : undefined;
+	}
+
 	keySource(name: string): KeySource | undefined {
 		const service = this.service(name);
 		return service ? resolveKey(service, this.auth)?.source : undefined;
@@ -198,6 +209,7 @@ export class Endpoints {
 			return;
 		}
 		const betas = new Map(models.map((model) => [model.id, model.betas]));
+		const catalog = this.cache[name];
 		const registered = this.sync(name, () => this.pi.registerProvider(name, {
 			name: service.displayName || name,
 			baseUrl: service.baseUrl,
@@ -207,7 +219,7 @@ export class Endpoints {
 			// 会话、压缩和摘要请求都经过这里，插件事件 before_provider_request 覆盖不到后两者。
 			streamSimple: (model, context, options) =>
 				streamSimpleAnthropic(model as Model<"anthropic-messages">, context, withBetas(options, this.betas.get(name)?.get(model.id) ?? [])),
-			models: [...models.map(toPiModel), ...imageModels(service)],
+			models: [...models.map((model) => toPiModel(service, model, catalog)), ...imageModels(service)],
 			images: { [IMAGE_API]: { generateImages } },
 			// 交互模式和 RPC 模式启动后、打开 /model 时，pi 会调用它刷新目录。
 			// 重新注册时 pi 会以 allowNetwork: false 再调用一次，这时不刷新，也就不会再触发 models.dev 更新和“每系最新”。
@@ -235,7 +247,9 @@ export class Endpoints {
 
 	private piModels(name: string, models: ResolvedModel[]) {
 		this.betas.set(name, new Map(models.map((model) => [model.id, model.betas])));
-		return models.map(toPiModel);
+		const service = this.service(name);
+		const catalog = this.cache[name];
+		return models.map((model) => toPiModel(service, model, catalog));
 	}
 
 	/** 已启用的对话模型。models.dev 标为其他类型的模型即使已启用也不注册。 */
@@ -935,10 +949,22 @@ export function validateOverride(override: ModelOverride): void {
 	}
 }
 
-/** 交给 pi 的请求头值也会被当作 $ENV 和 !命令 解释，这里转义成字面值。 */
-function toPiModel(model: ResolvedModel) {
+/**
+ * 交给 pi 的模型配置：请求头值转义成字面值；宿主支持原生 `persistent` 档位时，
+ * 仅对满足 Persistent 支持条件的 Astra 模型补充 `thinkingLevelMap.persistent`，
+ * 映射值取安全的常规档位（优先 `high`）作为未经过主对话请求钩子时的回退，不影响管理页显示与固定 `PI_LEVELS`。
+ */
+function toPiModel(service: ServiceConfig | undefined, model: ResolvedModel, catalog: Catalog | undefined) {
 	const config = toProviderModel(model);
 	config.headers = escapeHeaders(config.headers);
+	if (service && hostSupportsNativePersistent()) {
+		if (persistentEffortForModel(service, model, catalog)) {
+			config.thinkingLevelMap = {
+				...(config.thinkingLevelMap ?? {}),
+				[PERSISTENT_LEVEL]: pickPersistentFallbackEffort(config.thinkingLevelMap),
+			} as ThinkingLevelMap;
+		}
+	}
 	return config;
 }
 
