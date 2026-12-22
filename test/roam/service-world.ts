@@ -4,12 +4,13 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context, defineFacet, invalid, type PluginFacet, type PiRoamPrincipal, type Reference, until, uuidv7 } from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT as context, defineFacet, type PluginFacet, type PiRoamPrincipal, type Reference, until, uuidv7 } from "@earendil-works/pi-roam/v1";
 import { type AttemptId, flowOf } from "@earendil-works/pi-roam/v1/auth";
 import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { CredentialSignIns } from "@earendil-works/pi-roam/v1/server/auth";
-import { Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
+import { secretError, Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
 import { builtInPlugin, type KindServer, kindServer, type PagePerson, pluginFacet, serveConfigFiles, standInConfig, within } from "@earendil-works/pi-roam/v1/testing";
+import { setModelsDevForTest } from "../../src/modelsdev.ts";
 import { ServiceAccount } from "../../src/roam/account.ts";
 import { type ServiceId, ServiceKind } from "../../src/roam/contract.ts";
 import { endpointsPlugin } from "../../src/roam/plugin.ts";
@@ -22,7 +23,9 @@ export type ServiceRef = Reference<typeof ServiceKind.contract>;
 export interface ServiceWorld {
 	readonly k: KindServer<typeof ServiceKind>;
 	/** 密钥库里现存的内容，按编号。 */
-	readonly secrets: ReadonlyMap<string, string>;
+	readonly secrets: Map<string, string>;
+	/** 设置 `failure` 后，读密钥时抛出密钥库的这个错误；`reads` 是读过的次数。 */
+	readonly vault: { failure: Parameters<typeof secretError>[0] | undefined; reads: number };
 	readonly ann: PagePerson;
 	/** `ann` 填写密钥，返回一次性的编号，用于新建服务。 */
 	key(value: string): Promise<AttemptId>;
@@ -34,8 +37,14 @@ export interface ServiceWorld {
 	close(): Promise<void>;
 }
 
-/** `modelsDev` 是 models.dev 本地文件里的服务商，默认有一个对话模型，让“每系最新”能运行。 */
-export async function serviceWorld(modelsDev: Record<string, Record<string, unknown>> | null = { openai: { "gpt-known": {} } }): Promise<ServiceWorld> {
+/**
+ * `modelsDev` 是 models.dev 本地文件里的服务商，默认有一个对话模型，让“每系最新”能运行。
+ * `online` 为真时允许下载 models.dev，用例要自己代替全局的 `fetch`。
+ */
+export async function serviceWorld(modelsDev: Record<string, Record<string, unknown>> | null = { openai: { "gpt-known": {} } }, online = false): Promise<ServiceWorld> {
+	// models.dev 的数据和下载状态是模块级的，前一个用例留下的要清掉。
+	setModelsDevForTest(undefined);
+	const vaultState: ServiceWorld["vault"] = { failure: undefined, reads: 0 };
 	const cacheDir = await mkdtemp(join(tmpdir(), "pi-endpoints-roam-"));
 	if (modelsDev !== null) {
 		await mkdir(join(cacheDir, "pi-endpoints"));
@@ -55,7 +64,7 @@ export async function serviceWorld(modelsDev: Record<string, Record<string, unkn
 						home: "/",
 						config: standInConfig(),
 						cacheDir,
-						modelCatalogOrigin: null,
+						modelCatalogOrigin: online ? "http://127.0.0.1:9" : null,
 						runner: async () => undefined,
 						get host() {
 							return k?.host;
@@ -77,8 +86,10 @@ export async function serviceWorld(modelsDev: Record<string, Record<string, unkn
 					return token;
 				},
 				get: async ({ thing, token }) => {
+					vaultState.reads++;
+					if (vaultState.failure !== undefined) throw secretError(vaultState.failure);
 					const value = secrets.get(`${thing} ${token}`);
-					if (value === undefined) throw invalid("args", "no such secret");
+					if (value === undefined) throw secretError("item-missing");
 					return new TextEncoder().encode(value);
 				},
 				replace: unused,
@@ -121,6 +132,7 @@ export async function serviceWorld(modelsDev: Record<string, Record<string, unkn
 	return {
 		k,
 		secrets,
+		vault: vaultState,
 		ann,
 		key,
 		keyFor: async (ref, value, address) => answer(await ref.startSignIn!(address === undefined ? {} : { address }, context), value),

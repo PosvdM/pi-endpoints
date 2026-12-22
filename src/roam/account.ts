@@ -31,19 +31,19 @@ import { AttemptId, flowOf } from "@earendil-works/pi-roam/v1/auth";
 import { ModelCatalog, ModelId, type ModelInfo, ModelsRefreshedAt, RequestAuth } from "@earendil-works/pi-roam/v1/providers";
 import { saveSignInCredential } from "@earendil-works/pi-roam/v1/server/auth";
 import { CheckSchedule, ModelRows, modelRows } from "@earendil-works/pi-roam/v1/server/providers";
-import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
+import { Secrets, valueUnavailable, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { type Catalog, fetchCatalog } from "../catalog.ts";
 import type { LatestResult } from "../family.ts";
-import { latestFor } from "../latest.ts";
-import { hasModelsDevData } from "../modelsdev.ts";
+import { latestFor, mayHaveLatest } from "../latest.ts";
+import { RETRY_AFTER_MS } from "../modelsdev.ts";
 import { type ResolvedModel, usesFallback } from "../resolve.ts";
 import { CatalogRow, type RefreshProblem, Replacement, ServiceAddress, ServiceId, ServiceKind, ServiceSettings } from "./contract.ts";
 import { messages } from "./messages.ts";
-import { ModelData } from "./model-data.ts";
+import { ModelData, type ModelsDevState } from "./model-data.ts";
 import { endpointsPlugin } from "./plugin.ts";
-import { refreshProblem } from "./refresh-problem.ts";
+import { refreshProblem, withoutKey } from "./refresh-problem.ts";
 import { guardedFetch, isSendable } from "./request-guard.ts";
-import { definitionOf, infoOf, offered, resolveModels, rowOf, serviceConfig } from "./service-models.ts";
+import { definitionOf, infoOf, offered, resolveModels, rowOf, serviceConfig, uniqueModels } from "./service-models.ts";
 
 /** 目录多久自动刷新一次，和 Roam 自带提供商的在线目录相同。 */
 export const REFRESH_MS = 4 * 60 * 60 * 1000;
@@ -55,8 +55,8 @@ export const REFRESH_TIMEOUT_MS = 15_000;
  * 所以不在任务运行时更换。
  */
 export const QUIET_MS = 10 * 60 * 1000;
-/** 还没有 models.dev 数据时，隔这么久再检查一次能不能更换。 */
-const MODELS_DEV_RETRY_MS = 30 * 60 * 1000;
+/** models.dev 下载失败后多久再试，不能短于 `updateModelsDev()` 自己的退避时间。 */
+const MODELS_DEV_RETRY_MS = RETRY_AFTER_MS + 1000;
 
 const StoredSettings = obj({
 	address: str(),
@@ -105,6 +105,7 @@ export const ServiceAccount = endpointsPlugin.local("account", {
 	version: 1,
 	params: { service: ServiceId },
 	members: {
+		/** 有密钥，并且没有发现它读不出来。 */
 		signedIn: bool(),
 		models: ModelRows,
 		listed: ModelCatalog,
@@ -137,6 +138,16 @@ export function keyToStore(credential: unknown): { readonly key: string } {
 
 type Refusal = "noAttempt" | "keyEmpty" | "keyInvalid" | "changedMeanwhile" | "addressInvalid";
 
+/** 没有密钥，或者密钥库里的密钥丢失、损坏，需要用户重新填写。 */
+class KeyNeeded extends PluginError {
+	readonly reason: "needsKey" | "keyUnreadable";
+
+	constructor(reason: KeyNeeded["reason"]) {
+		super(endpointsPlugin.id("needs-key"), `pi-endpoints: ${reason}`, { message: messages.message(reason) });
+		this.reason = reason;
+	}
+}
+
 export function refused(key: Refusal) {
 	return invalid("args", `pi-endpoints: ${key}`, { message: messages.message(key) });
 }
@@ -153,57 +164,101 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 			const data = self.get(ModelData, {});
 			const secrets = self.get(Secrets, {});
 			const problem = self.writable<RefreshProblem | null>(null);
+			/** 发现读不出来的密钥的编号。换了密钥后编号不同，自然失效。不保存，对象每次启动时重新检查。 */
+			const lostToken = self.writable("");
 
 			/** 当前地址的目录。更换地址后，旧地址的目录不再使用。 */
 			const catalogOf = (settings: StoredSettings, catalog: Static<typeof StoredCatalog> | null): Catalog | undefined =>
 				catalog !== null && catalog.baseUrl === settings.address ? catalog : undefined;
 			const currentCatalog = () => catalogOf(stored.value.value, saved.value.value);
 
-			// 几个成员都从同一份解析结果算出，输入不变时只解析一次。
-			let last: { readonly from: readonly unknown[]; readonly models: ResolvedModel[] } | undefined;
-			const resolved = (settings: StoredSettings, catalog: Static<typeof StoredCatalog> | null, changedAt: number) => {
-				const from = [settings, catalog, changedAt];
-				if (last === undefined || last.from.some((value, at) => value !== from[at])) {
-					last = { from, models: resolveModels(settings, catalogOf(settings, catalog)) };
-				}
-				return last.models;
-			};
+			// 几个成员和定时检查都从同一份结果算出，输入不变时只算一次。`changedAt` 变化说明 models.dev 数据变了。
+			const resolved = latestOnly((settings: StoredSettings, catalog: Static<typeof StoredCatalog> | null, _changedAt: number) =>
+				resolveModels(settings, catalogOf(settings, catalog)),
+			);
 			const sources = [stored.value, saved.value, data.changedAt] as const;
 
-			/** 现在可以做的“每系最新”替换。没有 models.dev 数据时分不出哪些模型能对话，先不换。 */
-			const planOf = (settings: StoredSettings, catalog: Catalog | undefined): LatestResult | undefined =>
-				catalog === undefined || !hasModelsDevData() ? undefined : latestFor(serviceConfig(settings), catalog);
+			/** 可以做的“每系最新”替换，不看开关。没有 models.dev 数据时分不出哪些模型能对话，不换。 */
+			const planOf = latestOnly(
+				(settings: StoredSettings, catalog: Static<typeof StoredCatalog> | null, _changedAt: number, modelsDev: ModelsDevState): LatestResult | undefined => {
+					const current = catalogOf(settings, catalog);
+					return current === undefined || modelsDev !== "ready" ? undefined : latestFor(serviceConfig(settings), current);
+				},
+			);
 
+			// 定时检查有三件事，各自的到期时间都由当前状态算出：刷新目录、下载 models.dev、更换模型。
+			// 状态变化后调用 `plan()` 重新安排，不需要由触发变化的地方决定接下来做哪件事。
 			const schedule = new CheckSchedule();
-			let lastRequestAt = Date.now();
+			/** 最近一次请求或启用模型的时间，更换模型从这时起等 `QUIET_MS`。 */
+			let lastUseAt = Date.now();
 			let failedAt = 0;
 			/** 地址或密钥变化后立即刷新，不等到期。 */
 			let refreshNow = false;
-			/** 什么时候处理刷新之后的事：更新 models.dev、更换模型。启动时先做一次。 */
-			let followAt = 0;
+			/** 下一次检查 models.dev 的时间，下载期间为无穷大。只在用得到它时有效。 */
+			let modelsDevDueAt = 0;
+			/** 更换模型时保存失败，这个时间之前不再试。 */
+			let switchRetryAt = 0;
 			// 地址或密钥变化、对象结束时，中止正在进行的刷新。
 			let runs = new AbortController();
 			let ended = false;
 
 			const refreshDueAt = (): number => {
-				if (stored.value.value.token === "") return Number.POSITIVE_INFINITY;
-				const catalog = currentCatalog();
+				const { token } = stored.value.value;
+				// 没有可用的密钥时暂停，重新填写后编号变化，立即刷新。
+				if (token === "" || token === lostToken.value) return Number.POSITIVE_INFINITY;
 				if (refreshNow) return 0;
+				const catalog = currentCatalog();
 				const due = catalog === undefined ? 0 : catalog.fetchedAt + REFRESH_MS;
 				return failedAt === 0 ? due : Math.max(due, failedAt + RETRY_MS);
 			};
-			const plan = () => schedule.dueAt(Math.min(refreshDueAt(), followAt));
+			/** 用得到 models.dev 的情况和 pi 扩展的 `needsModelsDev()` 相同：开关打开、可能有新版，或者有模型的参数要靠它补。 */
+			const modelsDevDue = (): number => {
+				const settings = stored.value.value;
+				const catalog = currentCatalog();
+				if (catalog === undefined) return Number.POSITIVE_INFINITY;
+				const needed =
+					settings.latestPerFamily ||
+					mayHaveLatest(serviceConfig(settings), catalog) ||
+					resolved(settings, saved.value.value, data.changedAt.value).some(usesFallback);
+				return needed ? modelsDevDueAt : Number.POSITIVE_INFINITY;
+			};
+			const switchDueAt = (): number => {
+				const settings = stored.value.value;
+				if (!settings.latestPerFamily) return Number.POSITIVE_INFINITY;
+				if (planOf(settings, saved.value.value, data.changedAt.value, data.modelsDev.value) === undefined) return Number.POSITIVE_INFINITY;
+				return Math.max(lastUseAt + QUIET_MS, switchRetryAt);
+			};
+			const plan = () => schedule.dueAt(Math.min(refreshDueAt(), modelsDevDue(), switchDueAt()));
+
+			/** 密钥丢失或损坏：状态变成需要重新填写。临时性的故障不算。 */
+			const loseKey = (token: string) => {
+				lostToken.set(token);
+				problem.set({ message: messages.message("keyUnreadable"), details: "", at: epochNow() });
+				plan();
+			};
+			/** 之前读不出来的密钥又能读了，如补上了密钥库的密钥。 */
+			const recoverKey = () => {
+				lostToken.set("");
+				failedAt = 0;
+				problem.set(null);
+				plan();
+			};
 
 			const readKey = async (context: Context): Promise<{ address: string; token: string; key: string }> => {
 				for (let attempt = 0; ; attempt++) {
 					const { address, token } = stored.value.value;
-					if (token === "") throw new PluginError(endpointsPlugin.id("needs-key"), "pi-endpoints: no API key", { message: messages.message("needsKey") });
+					if (token === "") throw new KeyNeeded("needsKey");
 					try {
-						const key = await withSecret(secrets, { thing: service, token }, (bytes) => (JSON.parse(new TextDecoder().decode(bytes)) as { key: string }).key, context);
+						const key = await withSecret(secrets, { thing: service, token }, storedKey, context);
+						if (lostToken.value === token) recoverKey();
 						return { address, token, key };
 					} catch (error) {
 						// 读的同时换了密钥，旧密钥已经删除：用新的再读一次。
-						if (attempt > 0 || stored.value.value.token === token) throw error;
+						const replaced = stored.value.value.token !== token;
+						if (replaced && attempt === 0) continue;
+						if (replaced || !(valueUnavailable(error) || error instanceof SyntaxError)) throw error;
+						loseKey(token);
+						throw new KeyNeeded("keyUnreadable");
 					}
 				}
 			};
@@ -219,25 +274,30 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					const now = await readKey(context);
 					key = now.key;
 					const stops = [run, timeout, ...(context.abortSignal === undefined ? [] : [context.abortSignal])];
-					const catalog = await fetchCatalog(now.address, key, { signal: AbortSignal.any(stops), fetch: guardedFetch(now.address) });
+					const catalog = await fetchCatalog(now.address, key, {
+						signal: AbortSignal.any(stops),
+						fetch: guardedFetch(now.address),
+						cleanBody: (body) => withoutKey(body, key),
+					});
 					if (run.aborted) return "superseded";
 					try {
-						await saved.update(() => ({ ...catalog, baseUrl: now.address }), context);
+						await saved.update(() => ({ ...catalog, models: uniqueModels(catalog.models), baseUrl: now.address }), context);
 					} catch (error) {
 						reportError("pi-endpoints: a model list was not saved", error, context);
 						throw new SaveFailed();
 					}
 					failedAt = 0;
-					followAt = 0;
 					problem.set(null);
 					return undefined;
 				} catch (error) {
 					if (run.aborted || context.abortSignal?.aborted === true) return "superseded";
 					failure = error instanceof SaveFailed
 						? { message: messages.message("refreshInternal"), details: "" }
-						: error instanceof PluginError
-							? { message: messages.message("needsKey"), details: "" }
-							: refreshProblem(error, key, timeout.aborted ? REFRESH_TIMEOUT_MS / 1000 : undefined);
+						: error instanceof KeyNeeded
+							? { message: messages.message(error.reason), details: "" }
+							: error instanceof PluginError
+								? { message: messages.message("vaultFailed"), details: "" }
+								: refreshProblem(error, key, timeout.aborted ? REFRESH_TIMEOUT_MS / 1000 : undefined);
 				}
 				failedAt = Date.now();
 				const shown: RefreshProblem = { ...failure, at: epochNow() };
@@ -257,27 +317,28 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 			const switchModels = async (force: boolean, ctx: Ctx<PiRoamPrincipal>): Promise<void> => {
 				await stored.update((current) => {
 					if (!force && !current.latestPerFamily) return current;
-					const result = planOf(current, catalogOf(current, saved.value.value));
+					const result = planOf(current, saved.value.value, data.changedAt.value, data.modelsDev.value);
 					if (result === undefined) return current;
 					return { ...current, enabled: result.enabled, switched: { at: epochNow(), replacements: result.replacements } };
 				}, ctx);
 			};
 
-			/** 刷新之后：需要时更新 models.dev，服务空闲时更换模型。 */
-			const follow = async (ctx: Ctx<PiRoamPrincipal>): Promise<void> => {
-				followAt = Number.POSITIVE_INFINITY;
-				const settings = stored.value.value;
-				if (currentCatalog() === undefined) return;
-				if (settings.latestPerFamily || resolved(settings, saved.value.value, data.changedAt.value).some(usesFallback)) await data.update({}, ctx);
-				if (!stored.value.value.latestPerFamily) return;
-				if (!hasModelsDevData()) {
-					followAt = Date.now() + MODELS_DEV_RETRY_MS;
-					return;
-				}
-				if (planOf(stored.value.value, currentCatalog()) === undefined) return;
-				const quietAt = lastRequestAt + QUIET_MS;
-				if (quietAt > Date.now()) followAt = quietAt;
-				else await switchModels(false, ctx);
+			/** 在后台更新 models.dev。连不上时要等 60 秒，不能让刷新目录等它。 */
+			const startModelsDev = (ctx: Ctx<PiRoamPrincipal>): void => {
+				modelsDevDueAt = Number.POSITIVE_INFINITY;
+				void data
+					.update({}, ctx)
+					.then(
+						(state) => {
+							modelsDevDueAt = Date.now() + (state === "failed" ? MODELS_DEV_RETRY_MS : REFRESH_MS);
+						},
+						(error: unknown) => {
+							const stopped = ctx.abortSignal?.aborted === true;
+							modelsDevDueAt = stopped ? 0 : Date.now() + MODELS_DEV_RETRY_MS;
+							if (!stopped) reportError("pi-endpoints: models.dev was not updated", error, ctx);
+						},
+					)
+					.then(plan);
 			};
 
 			self.open(
@@ -307,24 +368,30 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 				route = next;
 				plan();
 			});
+			self.on(saved.value, async () => plan());
+			self.on(data.changedAt, async () => plan());
+			self.on(data.modelsDev, async () => plan());
 			self.onLive(async (ctx) => {
 				route ??= routeOf(stored.value.value);
+				// 目录没到期时不会用到密钥，先读一次，密钥丢失时状态才正确。读不出来的结果由 `readKey()` 记下。
+				await readKey(ctx).catch(() => {});
 				plan();
 				await schedule.run(async () => {
 					try {
 						if (refreshDueAt() <= Date.now()) await refresh(ctx);
-						if (followAt <= Date.now()) await follow(ctx);
+						if (modelsDevDue() <= Date.now()) startModelsDev(ctx);
+						if (switchDueAt() <= Date.now()) await switchModels(false, ctx);
 					} catch (error) {
 						if (ctx.abortSignal?.aborted === true) return;
 						reportError("pi-endpoints: a scheduled check failed", error, ctx);
-						followAt = Date.now() + RETRY_MS;
+						switchRetryAt = Date.now() + RETRY_MS;
 					}
 					plan();
 				}, ctx);
 			});
 
 			return {
-				signedIn: self.derive([stored.value], ([{ token }]) => token !== ""),
+				signedIn: self.derive([stored.value, lostToken], ([{ token }, lost]) => token !== "" && token !== lost),
 				models: modelRows(
 					self,
 					self.derive(sources, ([settings, catalog, changedAt]): ModelInfo[] => offered(resolved(settings, catalog, changedAt), settings.enabled).map(infoOf)),
@@ -340,11 +407,12 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					const current = catalogOf(settings, catalog);
 					return current === undefined ? NO_REFRESH : { kind: "refreshed", at: epochOf(Math.max(current.fetchedAt, changedAt)) };
 				}),
-				settings: self.derive([...sources, problem], ([settings, catalog, , failure]): ServiceSettings => ({
+				settings: self.derive([...sources, data.modelsDev, problem], ([settings, catalog, changedAt, modelsDev, failure]): ServiceSettings => ({
 					address: settings.address,
 					latestPerFamily: settings.latestPerFamily,
-					pending: planOf(settings, catalogOf(settings, catalog))?.replacements ?? [],
+					pending: planOf(settings, catalog, changedAt, modelsDev)?.replacements ?? [],
 					switched: settings.switched,
+					modelsDevFailed: modelsDev === "failed",
 					problem: failure,
 				})),
 				catalog: self.derive(sources, ([settings, catalog, changedAt]) => {
@@ -357,7 +425,7 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					return found === undefined ? null : definitionOf(found, settings.address);
 				},
 				authorize: async (_args, ctx) => {
-					lastRequestAt = Date.now();
+					lastUseAt = Date.now();
 					const { address, key } = await readKey(ctx);
 					return { auth: { apiKey: key, baseUrl: address }, source: "API key" };
 				},
@@ -399,19 +467,19 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 						if (found === undefined) throw invalid("args", "pi-endpoints: no such model", { message: messages.message("notListed", model) });
 						if (rowOf(found, new Set()).notChat !== undefined) throw invalid("args", "pi-endpoints: not a chat model", { message: messages.message("cannotChat", model) });
 					}
-					return stored.update((current) => {
+					// 刚启用的旧版也留出等待时间，不会立即被换掉。
+					if (enabled && !stored.value.value.enabled.includes(model)) lastUseAt = Date.now();
+					await stored.update((current) => {
 						const rest = current.enabled.filter((id) => id !== model);
 						return { ...current, enabled: enabled ? [...rest, model] : rest };
 					}, ctx);
+					plan();
+					return null;
 				},
 				setLatestPerFamily: async ({ on }, ctx) => {
 					await stored.update((current) => ({ ...current, latestPerFamily: on }), ctx);
-					// 用户刚打开开关，不等空闲。还没有 models.dev 数据时，由定时检查下载后再换。
-					if (on) {
-						await switchModels(false, ctx);
-						followAt = 0;
-						plan();
-					}
+					// 用户刚打开开关，不等空闲。还没有 models.dev 数据时，由定时检查下载，之后照常等待。
+					if (on) await switchModels(false, ctx);
 					return null;
 				},
 				applyLatest: async (_args, ctx) => {
@@ -431,4 +499,24 @@ class SaveFailed extends Error {}
 /** 请求发到哪里、用哪个密钥。变化后，正在进行的刷新作废。 */
 function routeOf({ address, token }: StoredSettings): string {
 	return `${token} ${address}`;
+}
+
+/** 取出 Secrets 里存的密钥，内容不对时抛 `SyntaxError`。 */
+function storedKey(bytes: Uint8Array): string {
+	const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
+	const key = typeof value === "object" && value !== null ? (value as { key?: unknown }).key : undefined;
+	if (typeof key !== "string") throw new SyntaxError("pi-endpoints: the stored API key is damaged");
+	return key;
+}
+
+/** 记住最近一次的结果，参数不变时直接返回。 */
+function latestOnly<A extends readonly unknown[], T>(compute: (...args: A) => T): (...args: A) => T {
+	let last: { readonly args: A; readonly value: T } | undefined;
+	return (...args) => {
+		const known = last;
+		if (known !== undefined && args.every((value, at) => value === known.args[at])) return known.value;
+		const value = compute(...args);
+		last = { args, value };
+		return value;
+	};
 }

@@ -2,14 +2,15 @@
 
 import assert from "node:assert/strict";
 import { afterEach, it } from "node:test";
-import { BACKGROUND_CONTEXT as context, type ThingId } from "@earendil-works/pi-roam/v1";
-import type { ModelId, ModelInfo } from "@earendil-works/pi-roam/v1/providers";
+import { allow, BACKGROUND_CONTEXT as context, constant, PluginError, type ThingId } from "@earendil-works/pi-roam/v1";
+import { type ModelId, type ModelInfo, ModelProviderPromptCache } from "@earendil-works/pi-roam/v1/providers";
 import { ids } from "@earendil-works/pi-roam/v1/testing";
 import { type PageStandIns, pageStandIns, standIn, standInValue } from "@earendil-works/pi-roam/v1/testing/page";
 import { Settings } from "@earendil-works/pi-roam/v1/web";
 import { waitFor } from "@testing-library/dom";
 import { type CatalogRow, ServiceKind, type ServiceSettings } from "../../src/roam/contract.ts";
 import { groupedRows, shownRows } from "../../src/roam/model-list.tsx";
+import { messages } from "../../src/roam/messages.ts";
 import web from "../../src/roam/web.tsx";
 
 const pi = ids.workspace("pi");
@@ -39,7 +40,10 @@ const ROWS = [
 	row("text-vector-9", { hidden: true, notChat: "embedding" }),
 ];
 
-const SETTINGS: ServiceSettings = { address: "https://example.com", latestPerFamily: false, pending: [], switched: null, problem: null };
+/** 刷新失败时服务端抛出的错误。 */
+const refusal = (key: "changedMeanwhile" | "refreshNetwork") => new PluginError("posvdm.endpoints.refresh-failed", key, { message: messages.message(key) });
+
+const SETTINGS: ServiceSettings = { address: "https://example.com", latestPerFamily: false, pending: [], switched: null, modelsDevFailed: false, problem: null };
 
 let page: PageStandIns | undefined;
 afterEach(async () => {
@@ -47,7 +51,7 @@ afterEach(async () => {
 	page = undefined;
 });
 
-async function open(settings: ServiceSettings, ticks: ("read" | "manage" | "configure")[] = ["read", "manage", "configure"], language = "en") {
+async function open(settings: ServiceSettings, ticks: ("read" | "manage" | "configure")[] = ["read", "manage", "configure"], language = "en", refresh?: (shown: { value: ServiceSettings; set(next: ServiceSettings): void }) => never) {
 	const catalog = standInValue<CatalogRow[]>(ROWS);
 	const shown = standInValue<ServiceSettings>(settings);
 	const models = standInValue<{ rows: ModelInfo[]; moreAfter: boolean }>({ rows: [], moreAfter: false });
@@ -62,7 +66,7 @@ async function open(settings: ServiceSettings, ticks: ("read" | "manage" | "conf
 					promptCache: standInValue({ retention: "short", warm: true } as never).watch(self),
 					authorize: (args, ctx) => answer("authorize", args, ctx),
 					signInAgain: (args, ctx) => answer("signInAgain", args, ctx),
-					refreshModels: (args, ctx) => answer("refreshModels", args, ctx),
+					refreshModels: async (args, ctx) => (refresh === undefined ? answer("refreshModels", args, ctx) : refresh(shown)),
 					setPromptCache: (args, ctx) => answer("setPromptCache", args, ctx),
 					settings: () => shown.watch(self),
 					catalog: () => catalog.watch(self),
@@ -78,6 +82,16 @@ async function open(settings: ServiceSettings, ticks: ("read" | "manage" | "conf
 					},
 					applyLatest: async () => null,
 				})),
+				{
+					serve: (host) =>
+						host.serve(
+							ModelProviderPromptCache,
+							(_params, _principal, _admitted, self) => ({
+								tiers: standInValue([{ retention: "short" as const, seconds: 300 }, { retention: "long" as const, seconds: 3600 }]).watch(self),
+							}),
+							{ admit: () => constant(allow({})) } as never,
+						),
+				},
 			],
 			builtIns: ["things", "transcript", "mentions", "auth", "providers", "preferences", "translations"],
 			facets: [{ name: "posvdm.endpoints", facet: web }],
@@ -122,6 +136,60 @@ it("界面语言是中文时显示中文", async () => {
 	assert.ok(screen.queryByText(/已启用 1 个，共 5 个/) !== null);
 	assert.deepEqual(page!.errors, []);
 });
+
+it("模型有缓存时长时显示缓存设置", async () => {
+	const { screen } = await open(SETTINGS);
+	await waitFor(() => assert.ok(document.querySelector("[data-providers-cache-retention]") !== null));
+	assert.ok(screen.queryByText(/5 minutes/) !== null);
+	assert.ok(document.querySelector("[data-providers-keep-warm]") !== null);
+	assert.deepEqual(page!.errors, []);
+});
+
+it("刷新失败但没有记下原因时，显示这次的错误", async () => {
+	const { user, screen } = await open(SETTINGS, undefined, "en", () => {
+		throw refusal("changedMeanwhile");
+	});
+	await user.click(await screen.findByText("Refresh models"));
+	await waitFor(() => assert.ok(screen.queryByText(/changed meanwhile/) !== null));
+});
+
+it("记下了原因时只显示一次，恢复后不再显示", async () => {
+	let settings: { value: ServiceSettings; set(next: ServiceSettings): void } | undefined;
+	const { user, screen } = await open(SETTINGS, undefined, "en", (shown) => {
+		settings = shown;
+		shown.set({ ...shown.value, problem: { message: messages.message("refreshNetwork"), details: "", at: 1 as never } });
+		throw refusal("refreshNetwork");
+	});
+	await user.click(await screen.findByText("Refresh models"));
+	await waitFor(() => assert.equal(screen.queryAllByText(/couldn't be reached/).length, 1));
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.equal(screen.queryAllByText(/couldn't be reached/).length, 1);
+	settings!.set({ ...settings!.value, problem: null });
+	await waitFor(() => assert.equal(screen.queryAllByText(/couldn't be reached/).length, 0));
+});
+
+it("models.dev 下载失败时，在打开的“每系最新”下说明没有更换的原因", async () => {
+	const failed = () => document.querySelector("[data-endpoints-models-dev]");
+	await open({ ...SETTINGS, latestPerFamily: true, modelsDevFailed: true });
+	await waitFor(() => assert.match(failed()?.textContent ?? "", /models\.dev/));
+	await page!.close(context);
+	await open({ ...SETTINGS, modelsDevFailed: true });
+	await waitFor(() => assert.ok(document.querySelector("[data-endpoints-latest]") !== null));
+	assert.ok(failed() === null, "开关关闭时不显示");
+});
+
+for (const [language, heading] of [["en", "Other"], ["zh-Hans", "其他"]] as const) {
+	it(`看不出前缀的模型归到“${heading}”组`, async () => {
+		ROWS.push(row("4-mini"));
+		try {
+			const { screen } = await open(SETTINGS, undefined, language);
+			await waitFor(() => assert.ok(screen.queryByText(heading) !== null));
+			if (language === "en") assert.ok(screen.queryByText("其他") === null);
+		} finally {
+			ROWS.pop();
+		}
+	});
+}
 
 it("没有配置权限时不显示地址、开关和未启用的模型", async () => {
 	const { screen } = await open(SETTINGS, ["read"]);

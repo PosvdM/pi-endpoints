@@ -2,7 +2,8 @@
 
 import type { JsonValue, Model } from "@earendil-works/pi-roam/v1";
 import type { ModelId, ModelInfo } from "@earendil-works/pi-roam/v1/providers";
-import type { Catalog } from "../catalog.ts";
+import { findBuiltinIn, vendorOf } from "../builtin.ts";
+import type { Catalog, CatalogModel } from "../catalog.ts";
 import { isChatModel, type ResolvedModel, resolveService, supportedLevels, toProviderModel } from "../resolve.ts";
 import type { ServiceConfig } from "../service.ts";
 import { type CatalogRow, PROVIDER_TYPE } from "./contract.ts";
@@ -20,6 +21,16 @@ export type ServiceModel = Model<string> & {
 	/** 要追加的 Anthropic beta。 */
 	readonly betas?: readonly string[];
 };
+
+/**
+ * 按 id 合并重复的模型：保留第一条，缺的字段用后面的补。聚合多个渠道的中转站会把同一个 id 列出多次，
+ * 而 Roam 的模型列表要求每个 id 只出现一次。
+ */
+export function uniqueModels(models: readonly CatalogModel[]): CatalogModel[] {
+	const byId = new Map<string, CatalogModel>();
+	for (const model of models) byId.set(model.id, { ...model, ...byId.get(model.id) });
+	return [...byId.values()];
+}
 
 /** 目录里的全部模型，加上已启用但目录里没有的。 */
 export function resolveModels(choice: ServiceChoice, catalog: Catalog | undefined): ResolvedModel[] {
@@ -45,6 +56,18 @@ export function infoOf(model: ResolvedModel): ModelInfo {
 }
 
 /**
+ * Anthropic API 的缓存时长（秒），pi-ai 自带目录里 anthropic 的全部模型都是这两个值。用于自带目录还没有收录的 Claude，
+ * 如 Roam 1.10.0 的目录里没有 claude-opus-5-6。
+ */
+const ANTHROPIC_PROMPT_CACHE = { short: 300, long: 3600 } as const;
+
+/** 提示词缓存的时长。Roam 据此显示缓存设置和保温，没有时两者都不起作用。只有走 Anthropic 协议的 Claude 有公开的时长。 */
+function promptCacheOf(model: ResolvedModel): Model<string>["promptCache"] {
+	if (model.api.value !== "anthropic-messages" || vendorOf(model.id, model.ownedBy) !== "anthropic") return undefined;
+	return findBuiltinIn("anthropic", model.id)?.promptCache ?? ANTHROPIC_PROMPT_CACHE;
+}
+
+/**
  * 模型定义，写成 JSON。`baseUrl` 是服务根地址，会话进程发请求时用密钥附带的地址按协议拼接，
  * 所以更换地址后，旧定义也不会把新密钥发到旧地址。
  */
@@ -53,6 +76,7 @@ export function definitionOf(model: ResolvedModel, address: string): JsonValue {
 		...(toProviderModel(model) as Omit<Model<string>, "provider" | "baseUrl">),
 		provider: PROVIDER_TYPE,
 		baseUrl: address,
+		promptCache: promptCacheOf(model),
 		...(model.betas.length ? { betas: model.betas } : {}),
 	};
 	// 去掉值为 undefined 的字段，它们不是合法的 JSON。

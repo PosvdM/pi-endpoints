@@ -1,10 +1,11 @@
 // 服务这一种提供商在服务端的行为：目录、启用、密钥和地址。
 
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, it } from "node:test";
+import { afterEach, beforeEach, it, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
-import type { ModelId } from "@earendil-works/pi-roam/v1/providers";
+import { BUILT_IN_PROVIDERS, type ModelId } from "@earendil-works/pi-roam/v1/providers";
 import { within } from "@earendil-works/pi-roam/v1/testing";
+import { usesBuiltinProvider } from "../../src/builtin.ts";
 import { type FakeService, fakeService, json } from "./fake-service.ts";
 import { account, type ServiceWorld, serviceWorld } from "./service-world.ts";
 
@@ -94,7 +95,8 @@ it("不跟随跳转，密钥不发给其他主机", async () => {
 		const made = await world.make({ address: service.address, key: KEY });
 		await world.use(made, async (ref) => {
 			const { problem } = await until(ref.settings!, (now) => now.problem !== null, within("the refusal", context));
-			assert.deepEqual([problem?.message.key, problem?.message.params], ["refreshRedirect", [other.address]]);
+			assert.deepEqual([problem?.message.key, problem?.message.params ?? []], ["refreshRedirect", []]);
+			assert.equal(problem?.details, other.address);
 		});
 		assert.equal(other.requests.length, 0);
 	} finally {
@@ -315,6 +317,252 @@ it("没有配置权限的人看不到地址和未启用的模型", async () => {
 		assert.equal(ref.setEnabled, undefined);
 		assert.equal(ref.authorize, undefined);
 	});
+});
+
+const MINUTE = 60 * 1000;
+
+/** 把时钟拨到现在之后 `minutes` 分钟。定时检查仍按真实时间等待，要再调用一次方法让它重新安排。 */
+function clock(t: TestContext): (minutes: number) => void {
+	const real = Date.now;
+	return (minutes) => void t.mock.method(Date, "now", () => real() + minutes * MINUTE);
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+it("启用旧版后，连续 10 分钟没有请求就更换，期间的请求会重新计时", async (t) => {
+	service.models = [{ id: "gpt-6.1-sol", owned_by: "openai" }, { id: "gpt-6.2-sol", owned_by: "openai" }];
+	const made = await world.make({ address: service.address, key: KEY, latestPerFamily: true });
+	const at = clock(t);
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 2, within("the catalog", context));
+		await settle();
+		const enable = () => ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+		const offeredNow = async () => {
+			await enable();
+			await settle();
+			return ref.models.value.rows.map(({ model }) => model);
+		};
+		// 服务已经空闲很久，刚启用的旧版也不立即更换。
+		at(30);
+		assert.deepEqual(await offeredNow(), ["gpt-6.1-sol"]);
+		assert.deepEqual(ref.settings!.value.pending, [{ from: "gpt-6.1-sol", to: "gpt-6.2-sol" }]);
+		at(39);
+		assert.deepEqual(await offeredNow(), ["gpt-6.1-sol"], "不到 10 分钟");
+		await account(world, made, (each) => each.authorize({}, context));
+		at(41);
+		assert.deepEqual(await offeredNow(), ["gpt-6.1-sol"], "2 分钟前有请求");
+		at(50);
+		const requests = service.requests.length;
+		await enable();
+		await until(ref.models, (now) => now.rows[0]?.model === "gpt-6.2-sol", within("the switch", context));
+		assert.equal(service.requests.length, requests, "不靠刷新目录触发");
+	});
+});
+
+/** 代替全局的 `fetch`：models.dev 的请求交给 `answer`，其余照常发送。返回收到的次数。 */
+function modelsDevFetch(t: TestContext, answer: () => Promise<Response>): () => number {
+	const real = globalThis.fetch;
+	let count = 0;
+	t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+		if (!String(input).startsWith("https://models.dev/")) return real(input, init);
+		count++;
+		return answer();
+	});
+	return () => count;
+}
+
+const MODELS_DEV = { openai: { models: { "gpt-known": { type: "chat" } } } };
+
+it("models.dev 没有响应时，换地址和换密钥照常立即刷新；下载失败时说明原因，之后重试", async (t) => {
+	await world.close();
+	world = await serviceWorld(null, true);
+	const next = await fakeService([{ id: "gpt-6.1-sol", owned_by: "openai" }, { id: "gpt-6.2-sol", owned_by: "openai" }]);
+	const waiting = Promise.withResolvers<Response>();
+	let answer = () => waiting.promise;
+	const downloads = modelsDevFetch(t, () => answer());
+	const at = clock(t);
+	try {
+		const made = await world.make({ address: service.address, key: KEY, latestPerFamily: true });
+		await world.use(made, async (ref) => {
+			await until(ref.catalog!, (now) => now.length === 2, within("the catalog", context));
+			await eventually(() => downloads() === 1);
+			const before = service.requests.length;
+			await ref.signInAgain!({ attempt: await world.keyFor(ref, "sk-second-987654") }, context);
+			await eventually(() => service.requests.length > before);
+			await ref.setAddress!({ address: next.address, attempt: await world.keyFor(ref, "sk-new-address-1", next.address) }, context);
+			await until(ref.catalog!, (now) => now.some(({ model }) => model === "gpt-6.2-sol"), within("the new address's catalog", context));
+			assert.equal(downloads(), 1, "下载还没有结束");
+			await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+
+			waiting.reject(new Error("no network"));
+			await until(ref.settings!, (now) => now.modelsDevFailed, within("the failed download", context));
+			assert.deepEqual(ref.settings!.value.pending, []);
+			// 等重试的时间记下后再拨时钟。
+			await settle();
+
+			answer = async () => Response.json(MODELS_DEV);
+			at(32);
+			await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+			await until(ref.settings!, (now) => !now.modelsDevFailed, within("the retried download", context));
+			await until(ref.models, (now) => now.rows[0]?.model === "gpt-6.2-sol", within("the switch", context));
+			assert.equal(downloads(), 2);
+		});
+	} finally {
+		waiting.reject(new Error("over"));
+		await next.close();
+	}
+});
+
+it("“每系最新”关闭时，可能有新版才下载 models.dev，之后提示新版", async (t) => {
+	await world.close();
+	world = await serviceWorld(null, true);
+	const downloads = modelsDevFetch(t, async () => Response.json(MODELS_DEV));
+	// 参数都能从 pi-ai 自带目录取得，不需要 models.dev 补。
+	service.models = [{ id: "claude-opus-5", owned_by: "anthropic" }, { id: "claude-opus-5-5", owned_by: "anthropic" }];
+	const made = await world.make({ address: service.address, key: KEY });
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 2, within("the catalog", context));
+		await ref.setEnabled!({ model: id("claude-opus-5-5"), enabled: true }, context);
+		await settle();
+		assert.equal(downloads(), 0);
+		await ref.setEnabled!({ model: id("claude-opus-5"), enabled: true }, context);
+		const { pending } = await until(ref.settings!, (now) => now.pending.length > 0, within("the newer version", context));
+		assert.deepEqual(pending, [{ from: "claude-opus-5", to: "claude-opus-5-5" }]);
+		assert.equal(downloads(), 1);
+	});
+});
+
+it("跳转到登录页时，没有配置权限的人看不到服务地址", async () => {
+	service.answer = (_request, response) => {
+		response.writeHead(302, { location: "/login" });
+		response.end();
+		return true;
+	};
+	const made = await world.make({ address: service.address, key: KEY });
+	const bob = await world.k.person("Bob");
+	const { host } = new URL(service.address);
+	await world.use(made, async (ref) => {
+		const { problem } = await until(ref.settings!, (now) => now.problem !== null, within("the refusal", context));
+		assert.equal(problem?.details, service.address, "有配置权限的人看得到详细原因");
+		await assert.rejects(ref.refreshModels!({}, context), (error: Error) => {
+			assert.equal(messageKey(error), "refreshRedirect");
+			return !JSON.stringify(error, Object.getOwnPropertyNames(error)).includes(host);
+		});
+		await world.k.holding(bob, world.k.pi, made, async (seen) => {
+			const info = await until(seen.info, (now) => now.catalog.kind === "failed", within("the failure", context));
+			assert.ok(!JSON.stringify(info).includes(host));
+		});
+	});
+});
+
+it("密钥丢失或损坏时要求重新填写，暂停定时刷新，重新填写后恢复", async (t) => {
+	const made = await world.make({ address: service.address, key: KEY });
+	const at = clock(t);
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 2, within("the catalog", context));
+		assert.equal(ref.info.value.status, "signedIn");
+		world.secrets.clear();
+		await assert.rejects(account(world, made, (each) => each.authorize({}, context)), (error) => messageKey(error) === "keyUnreadable");
+		await until(ref.info, (now) => now.status === "signInAgain", within("the lost key", context));
+		await until(ref.settings!, (now) => now.problem?.message.key === "keyUnreadable", within("the reason", context));
+		const { reads } = world.vault;
+		at(5 * 60);
+		await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+		await settle();
+		assert.equal(world.vault.reads, reads, "定时刷新已暂停");
+
+		const before = service.requests.length;
+		await ref.signInAgain!({ attempt: await world.keyFor(ref, "sk-second-987654") }, context);
+		await until(ref.info, (now) => now.status === "signedIn", within("the new key", context));
+		await eventually(() => service.requests.length > before);
+		await until(ref.settings!, (now) => now.problem === null, within("the recovery", context));
+
+		// 内容损坏和丢失一样；密钥库恢复后，下一次请求就能用。
+		world.vault.failure = "item-unreadable";
+		await assert.rejects(ref.refreshModels!({}, context), (error) => messageKey(error) === "keyUnreadable");
+		await until(ref.info, (now) => now.status === "signInAgain", within("the damaged key", context));
+		world.vault.failure = undefined;
+		await account(world, made, (each) => each.authorize({}, context));
+		await until(ref.info, (now) => now.status === "signedIn", within("the key read again", context));
+	});
+});
+
+it("密钥库的临时故障不要求重新填写，之后重试", async (t) => {
+	const made = await world.make({ address: service.address, key: KEY });
+	const at = clock(t);
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 2, within("the catalog", context));
+		world.vault.failure = "vault-failed";
+		await assert.rejects(ref.refreshModels!({}, context), (error) => messageKey(error) === "vaultFailed");
+		await until(ref.settings!, (now) => now.problem?.message.key === "vaultFailed", within("the failure", context));
+		assert.equal(ref.info.value.status, "signedIn");
+		world.vault.failure = undefined;
+		at(4 * 60 + 16);
+		await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+		await until(ref.settings!, (now) => now.problem === null, within("the retry", context));
+	});
+});
+
+it("目录里重复的模型只列一次，缺的参数用后面的补", async () => {
+	service.models = [
+		{ id: "gpt-6.1-sol", owned_by: "openai", context_window: 200000 },
+		{ id: "claude-opus-5-5", owned_by: "anthropic" },
+		{ id: "gpt-6.1-sol", owned_by: "openai", context_window: 400000, max_output_tokens: 64000 },
+	];
+	const made = await world.make({ address: service.address, key: KEY });
+	await world.use(made, async (ref) => {
+		const rows = await until(ref.catalog!, (now) => now.length > 0, within("the catalog", context));
+		assert.deepEqual(rows.map((row) => [row.model, row.contextWindow, row.maxTokens]).slice(0, 1), [["gpt-6.1-sol", 200000, 64000]]);
+		assert.deepEqual(rows.map((row) => row.model), ["gpt-6.1-sol", "claude-opus-5-5"]);
+		await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+		const { rows: models } = await until(ref.models, (now) => now.rows.length > 0, within("the enabled model", context));
+		assert.equal(models.length, 1);
+	});
+});
+
+it("服务端原文先去掉密钥再截断，不留下半个密钥", async () => {
+	const long = `sk-${"abcdefgh".repeat(120)}`;
+	service.answer = (_request, response) => {
+		// 第三份密钥跨过 2000 个字符的截断处。
+		json(response, 500, { error: `${long} ${long} ${long}` });
+		return true;
+	};
+	const made = await world.make({ address: service.address, key: long });
+	await world.use(made, async (ref) => {
+		const { problem } = await until(ref.settings!, (now) => now.problem !== null, within("the failure", context));
+		assert.match(problem?.details ?? "", /\[redacted\] \[redacted\] \[redacted\]/);
+		assert.doesNotMatch(problem?.details ?? "", /abcdefgh/);
+	});
+});
+
+it("Claude 的定义带缓存时长，自带目录里没有的按 Anthropic 的 5 分钟和 1 小时", async () => {
+	service.models = [
+		{ id: "claude/claude-opus-5-6", owned_by: "anthropic" },
+		{ id: "claude-opus-99", owned_by: "anthropic" },
+		{ id: "claude-relayed", native_endpoints: ["/v1/chat/completions"] },
+		{ id: "gpt-6.1-sol", owned_by: "openai" },
+	];
+	const made = await world.make({ address: service.address, key: KEY });
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 4, within("the catalog", context));
+		const found: Record<string, unknown> = {};
+		for (const { id: model } of service.models as { id: string }[]) {
+			await ref.setEnabled!({ model: id(model), enabled: true }, context);
+			found[model] = (await definition(made, model))?.promptCache;
+		}
+		const cache = { short: 300, long: 3600 };
+		assert.deepEqual(found, { "claude/claude-opus-5-6": cache, "claude-opus-99": cache, "claude-relayed": undefined, "gpt-6.1-sol": undefined });
+	});
+});
+
+// 自带目录增加服务商时这里会失败：订阅套餐和转卖商加进 `builtin.ts` 的名单，直营服务商加进下面的列表。
+it("只用直营服务商的自带目录", () => {
+	const direct = BUILT_IN_PROVIDERS.map(({ providerType }) => providerType as string).filter(usesBuiltinProvider);
+	assert.deepEqual(direct, [
+		"ant-ling", "anthropic", "deepseek", "google", "meta", "minimax", "minimax-cn", "mistral", "moonshotai", "moonshotai-cn",
+		"openai", "openai-codex", "typesafe", "xai", "xiaomi", "zai",
+	]);
+	for (const plan of ["qwen-token-plan-individual-cn", "other-token-plan-eu", "glm-coding-plan", "google-ai-ultra"]) assert.ok(!usesBuiltinProvider(plan), plan);
 });
 
 async function definition(made: Parameters<typeof account>[1], model: string): Promise<Record<string, unknown> | null> {

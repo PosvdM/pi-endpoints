@@ -42,7 +42,7 @@ export const CatalogRow = obj({
 });
 export type CatalogRow = Static<typeof CatalogRow>;
 
-/** 最近一次刷新失败的原因。`details` 是服务端返回的原文，已去掉密钥。 */
+/** 最近一次刷新失败的原因。`message` 不含地址；`details` 是跳转的目标、服务端返回的原文或网络错误，已去掉密钥。 */
 export const RefreshProblem = obj({ message: MessageSchema, details: str(), at: EpochMs });
 export type RefreshProblem = Static<typeof RefreshProblem>;
 
@@ -54,6 +54,8 @@ export const ServiceSettings = obj({
 	pending: arr(Replacement),
 	/** 最近一次替换。 */
 	switched: union([nul(), obj({ at: EpochMs, replacements: arr(Replacement) })]),
+	/** 没有 models.dev 数据，最近一次下载也失败了，算不出替换。 */
+	modelsDevFailed: bool(),
 	problem: union([nul(), RefreshProblem]),
 });
 export type ServiceSettings = Static<typeof ServiceSettings>;

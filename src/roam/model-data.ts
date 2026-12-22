@@ -1,13 +1,19 @@
 // 解析模型参数要用的两份数据：pi-ai 自带的模型目录和 models.dev。整个服务器共用一份，活到插件卸载。
 
 import { join } from "node:path";
-import { type FacetHost, method, num, obj, type PiRoamPrincipal, reportError } from "@earendil-works/pi-roam/v1";
+import { type FacetHost, method, num, obj, oneOf, type PiRoamPrincipal, reportError, type Static } from "@earendil-works/pi-roam/v1";
 import { BUILT_IN_PROVIDERS } from "@earendil-works/pi-roam/v1/providers";
 import { loadProvider, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { type BuiltinCatalog, type BuiltinModel, setBuiltinCatalogSource, usesBuiltinProvider } from "../builtin.ts";
 import { readJson, writeJson } from "../json-file.ts";
-import { loadModelsDev, setModelsDevStorage, updateModelsDev } from "../modelsdev.ts";
+import { hasModelsDevData, loadModelsDev, modelsDevStatus, setModelsDevStorage, updateModelsDev } from "../modelsdev.ts";
 import { endpointsPlugin } from "./plugin.ts";
+
+/** models.dev 数据：可以用、还没有、没有并且最近一次下载失败。有旧数据时，更新失败也算可以用。 */
+export const ModelsDevState = oneOf("ready", "missing", "failed");
+export type ModelsDevState = Static<typeof ModelsDevState>;
+
+const modelsDevState = (): ModelsDevState => (hasModelsDevData() ? "ready" : modelsDevStatus().error === undefined ? "missing" : "failed");
 
 export const ModelData = endpointsPlugin.local("model-data", {
 	version: 1,
@@ -15,8 +21,12 @@ export const ModelData = endpointsPlugin.local("model-data", {
 	members: {
 		/** models.dev 数据最后一次变化的时间，0 表示启动后没有变化。变化后要重新解析模型。 */
 		changedAt: num(),
-		/** 到期时更新 models.dev。不会失败，间隔和退避由 `updateModelsDev()` 决定。 */
-		update: method(obj({})),
+		modelsDev: ModelsDevState,
+		/**
+		 * 到期时更新 models.dev，返回更新后的状态。下载失败不会抛错，间隔和退避由 `updateModelsDev()` 决定。
+		 * 最长要等 60 秒，调用方不要让其他工作等它。
+		 */
+		update: method(obj({}), ModelsDevState),
 	},
 });
 
@@ -24,6 +34,7 @@ export function serveModelData(host: FacetHost<PiRoamPrincipal>): void {
 	host.serve(ModelData, (_params, self) => {
 		const runtime = self.registry(ServerRuntime);
 		const changedAt = self.writable(0);
+		const modelsDev = self.writable<ModelsDevState>("missing");
 		self.open(
 			async () => {
 				// 缓存目录里的文件可以随时重新下载，不进备份。
@@ -39,6 +50,7 @@ export function serveModelData(host: FacetHost<PiRoamPrincipal>): void {
 					target: () => (file) => writeJson(path, file, { compact: true }),
 				});
 				loadModelsDev();
+				modelsDev.set(modelsDevState());
 				const catalog = await loadBuiltinCatalog();
 				setBuiltinCatalogSource(() => catalog);
 			},
@@ -46,11 +58,15 @@ export function serveModelData(host: FacetHost<PiRoamPrincipal>): void {
 		);
 		return {
 			changedAt: self.derive([changedAt], ([at]) => at),
+			modelsDev: self.derive([modelsDev], ([state]) => state),
 			update: async () => {
 				// Roam 用它关闭所有在线目录（如测试），这时也不访问 models.dev。
-				if (runtime.value.modelCatalogOrigin === null) return null;
-				if (await updateModelsDev()) changedAt.set(Date.now());
-				return null;
+				if (runtime.value.modelCatalogOrigin === null) return modelsDevState();
+				const changed = await updateModelsDev();
+				const state = modelsDevState();
+				modelsDev.set(state);
+				if (changed) changedAt.set(Date.now());
+				return state;
 			},
 		};
 	});

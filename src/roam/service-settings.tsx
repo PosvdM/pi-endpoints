@@ -22,7 +22,7 @@ import {
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
 import { SignInForm } from "@earendil-works/pi-roam/v1/web/auth";
-import { ModelsRefreshedRow, ModelsRow } from "@earendil-works/pi-roam/v1/web/providers";
+import { ModelsRefreshedRow, ModelsRow, PromptCacheSettings } from "@earendil-works/pi-roam/v1/web/providers";
 import { useMemo, useState } from "react";
 import { parseRoot } from "../service.ts";
 import { PROVIDER_NAME, type RefreshProblem, ServiceKind, type ServiceSettings } from "./contract.ts";
@@ -32,7 +32,7 @@ import { ModelList } from "./model-list.tsx";
 const FLOW = flowOf(ServiceKind);
 
 export const STATUS_READ = ["info"] as const;
-export const SETTINGS_READ = ["info", "models", "modelsRefreshedAt"] as const;
+export const SETTINGS_READ = ["info", "models", "modelsRefreshedAt", "promptCache"] as const;
 
 type Held = ThingSettingsProps<typeof ServiceKind, typeof SETTINGS_READ>["held"];
 type Configure = NonNullable<Held["can"]["configure"]>;
@@ -46,12 +46,18 @@ export function ServiceStatus({ held }: ThingSettingsProps<typeof ServiceKind, t
 
 export function ServiceSettingsPart({ thing, held, readOnly }: ThingSettingsProps<typeof ServiceKind, typeof SETTINGS_READ>) {
 	const { t } = useMessages(messages);
-	const { info, models, modelsRefreshedAt } = held.data;
+	const { info, models, modelsRefreshedAt, promptCache } = held.data;
 	const settings = useWatch(held.can.configure?.settings);
 	const catalog = useWatch(held.can.configure?.catalog);
 	const configure = readOnly ? undefined : held.can.configure;
 	const manage = readOnly ? undefined : held.can.manage;
 	const refreshing = useAction(manage);
+	const text = useMessageText();
+	const problem = settings?.problem ?? null;
+	// 刷新失败的原因通常也记在 `settings.problem` 里，只显示那一份。记下看到过的原因，恢复后点击时的旧错误也不再显示。
+	const [recorded, setRecorded] = useState<string>();
+	const current = problem === null ? undefined : text(problem.message);
+	if (current !== undefined && current !== recorded) setRecorded(current);
 	return (
 		<Stack align="stretch" data-endpoints-settings="" gap="small">
 			<RowList>
@@ -65,7 +71,8 @@ export function ServiceSettingsPart({ thing, held, readOnly }: ThingSettingsProp
 					refreshedAt={modelsRefreshedAt}
 				/>
 			</RowList>
-			{settings === undefined ? <ErrorLine text={refreshing.error} /> : <Problem problem={settings.problem} />}
+			<Problem problem={problem} />
+			<ErrorLine text={refreshing.error === (current ?? recorded) ? undefined : refreshing.error} />
 			{settings === undefined ? null : <Latest change={configure} settings={settings} />}
 			{catalog === undefined ? null : (
 				<>
@@ -75,6 +82,7 @@ export function ServiceSettingsPart({ thing, held, readOnly }: ThingSettingsProp
 					<ModelList change={configure} rows={catalog} />
 				</>
 			)}
+			<PromptCacheSettings promptCache={promptCache} provider={thing} set={manage?.setPromptCache} />
 			{settings === undefined ? null : <Connection address={settings.address} configure={configure} manage={manage} thing={thing} />}
 		</Stack>
 	);
@@ -96,7 +104,7 @@ function Problem({ problem }: { readonly problem: RefreshProblem | null }) {
 function Latest({ settings, change }: { readonly settings: ServiceSettings; readonly change: Configure | undefined }) {
 	const { t } = useMessages(messages);
 	const action = useAction(change);
-	const { latestPerFamily, pending, switched } = settings;
+	const { latestPerFamily, pending, switched, modelsDevFailed } = settings;
 	const listed = (changes: ServiceSettings["pending"]) => changes.map(({ from, to }) => t("change", from, to)).join(t("separator"));
 	return (
 		<div>
@@ -121,6 +129,7 @@ function Latest({ settings, change }: { readonly settings: ServiceSettings; read
 			{pending.length === 0 ? null : (
 				<RowNote data={{ "data-endpoints-pending": "" }}>{t(latestPerFamily ? "pendingWaiting" : "pendingAvailable", listed(pending))}</RowNote>
 			)}
+			{latestPerFamily && modelsDevFailed ? <RowNote data={{ "data-endpoints-models-dev": "failed" }}>{t("modelsDevFailed")}</RowNote> : null}
 			{switched === null ? null : <RowNote data={{ "data-endpoints-switched": "" }}>{t("switched", listed(switched.replacements), switched.at)}</RowNote>}
 			<ErrorLine text={action.error} />
 		</div>

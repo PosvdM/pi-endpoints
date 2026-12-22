@@ -5,7 +5,7 @@ import type { Context } from "@earendil-works/pi-roam/v1";
 import type { ModelId } from "@earendil-works/pi-roam/v1/providers";
 import { ErrorLine, type Owned, PickRow, RowHeading, RowList, RowNote, SwitchRow, useAction, useMessages } from "@earendil-works/pi-roam/v1/web";
 import { useMemo, useState } from "react";
-import { byPrefix, newestFirst, prefixOf, short } from "../web/app/util.js";
+import { byPrefix, newestFirst, OTHER_PREFIX, prefixOf, short } from "../web/app/util.js";
 import type { CatalogRow } from "./contract.ts";
 import { messages } from "./messages.ts";
 
@@ -67,7 +67,7 @@ export function ModelList({ rows, change }: { readonly rows: readonly CatalogRow
 			{groups.length === 0 ? <RowNote>{t("noneFound")}</RowNote> : null}
 			{groups.map((group) => (
 				<div key={group.prefix}>
-					<RowHeading>{group.prefix}</RowHeading>
+					<RowHeading>{group.prefix === OTHER_PREFIX ? t("otherModels") : group.prefix}</RowHeading>
 					<RowList>
 						{group.rows.map((row) => (
 							<ModelRow
