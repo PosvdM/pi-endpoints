@@ -326,6 +326,14 @@ describe("Endpoints 的校验和并发", () => {
 			expect(Object.keys(read("endpoints-cache.json"))).toEqual(["b"]);
 		});
 
+		it("改名同时换地址时带走密钥，不带走旧目录", () => {
+			const { endpoints } = setup();
+			endpoints.saveService({ name: "b", baseUrl: "https://new.test" } as never, "a");
+			expect(endpoints.apiKey("b")).toBe("sk-a");
+			expect(endpoints.catalog("b")).toBeUndefined();
+			expect(read("endpoints-cache.json")).toEqual({});
+		});
+
 		it("删除时密钥清不掉：报错，服务照样删除并注销；再新建同名服务时不沿用旧密钥和旧目录", () => {
 			const { endpoints, providers } = setup();
 			const unblock = block("endpoints-auth.json");
@@ -339,6 +347,26 @@ describe("Endpoints 的校验和并发", () => {
 			expect(endpoints.catalog("a")).toBeUndefined();
 			expect(read("endpoints-auth.json")).toEqual({});
 		});
+	});
+
+	it("别的 pi 删掉服务后，本进程新建或改名成同名的服务不显示旧的刷新错误", async () => {
+		vi.stubGlobal("fetch", async () => new Response("down", { status: 503 }));
+		const first = new Endpoints(fakePi().pi);
+		const second = new Endpoints(fakePi().pi);
+		const error = (name: string) => first.status().find((status) => status.name === name)?.error;
+		const failed = async () => {
+			first.setKey("a", "k");
+			await expect(first.refresh("a")).rejects.toThrow();
+			second.removeService("a");
+		};
+		first.saveService({ name: "a", baseUrl: "https://a.test", enabled: [], overrides: {} });
+		await failed();
+		first.saveService({ name: "a", baseUrl: "https://new.test", enabled: [], overrides: {} });
+		expect(error("a")).toBeUndefined();
+		await failed();
+		first.saveService({ name: "b", baseUrl: "https://b.test", enabled: [], overrides: {} });
+		first.saveService({ name: "a", baseUrl: "https://b.test" } as never, "b");
+		expect(error("a")).toBeUndefined();
 	});
 
 	it("注册失败的服务删除后，新建同名服务不显示旧的注册错误", () => {

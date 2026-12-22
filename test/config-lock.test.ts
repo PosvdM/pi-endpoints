@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +22,7 @@ beforeEach(() => {
 });
 afterEach(() => {
 	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
 	temp.cleanup();
 });
 
@@ -81,6 +82,29 @@ describe("跨进程的配置锁", () => {
 		expect(readConfig().services[0].enabled).toEqual([]);
 		expect(endpoints.service("a")?.enabled).toEqual([]);
 		expect(readFileSync(lockFile(), "utf8")).toBe("1 other");
+	});
+
+	it("过期的锁一直清不掉时，到时间也报错，不会一直等", () => {
+		foreignLock(60_000);
+		// .break 没过期，说明别的进程正在清理。
+		foreignLock(0, `${lockFile()}.break`);
+		vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(60_000);
+		expect(() => withConfigLock(() => {})).toThrow("另一个 pi 正在修改配置");
+	});
+
+	it("刷新目录写缓存时也要拿到锁", async () => {
+		vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ data: [{ id: "m" }] })));
+		const endpoints = new Endpoints(fakePi().pi);
+		endpoints.saveService({ name: "a", baseUrl: "https://a.test", enabled: [], overrides: {} });
+		endpoints.setKey("a", "k");
+		foreignLock(0);
+		const now = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(60_000);
+		await expect(endpoints.refresh("a")).rejects.toThrow("另一个 pi 正在修改配置");
+		expect(existsSync(join(temp.dir, "endpoints-cache.json"))).toBe(false);
+		now.mockRestore();
+		rmSync(lockFile());
+		await endpoints.refresh("a");
+		expect(endpoints.catalog("a")?.models).toHaveLength(1);
 	});
 
 	it("可以嵌套，出错时也释放", () => {

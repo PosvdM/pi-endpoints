@@ -33,9 +33,8 @@ function acquire(path: string): () => void {
 	const token = `${process.pid} ${randomUUID()}`;
 	const deadline = performance.now() + WAIT_MS;
 	while (!create(path, token)) {
-		if (isStale(path)) removeStale(path);
-		else if (performance.now() >= deadline) throw new Error(`另一个 pi 正在修改配置，等了 ${WAIT_MS / 1000} 秒仍未完成。请重试`);
-		else sleep(RETRY_MS);
+		if (performance.now() >= deadline) throw new Error(`另一个 pi 正在修改配置，等了 ${WAIT_MS / 1000} 秒仍未完成。请重试`);
+		if (!isStale(path) || !removeStale(path)) sleep(RETRY_MS);
 	}
 	return () => {
 		// 释放失败时不影响已经完成的修改，锁文件过期后由下一个等锁的进程清掉。
@@ -78,20 +77,26 @@ function isStale(path: string): boolean {
 }
 
 /**
- * 清掉过期的锁文件。几个进程可能同时发现它过期，直接删除会误删别的进程刚建好的新锁，
+ * 清掉过期的锁文件，返回清掉了没有，没有时由调用方稍后再试。几个进程可能同时发现它过期，直接删除会误删别的进程刚建好的新锁，
  * 所以先独占创建 `.break` 文件，再检查一次，仍然过期才删除。
  */
-function removeStale(path: string): void {
+function removeStale(path: string): boolean {
 	const guard = `${path}.break`;
-	if (!create(guard, "")) {
-		if (isStale(guard)) rmSync(guard, { force: true });
-		else sleep(RETRY_MS);
-		return;
-	}
+	if (!create(guard, "")) return isStale(guard) && remove(guard);
 	try {
-		if (isStale(path)) rmSync(path, { force: true });
+		return isStale(path) && remove(path);
 	} finally {
-		rmSync(guard, { force: true });
+		remove(guard);
+	}
+}
+
+/** 删除文件，返回是否成功。Windows 上文件被杀毒软件等短暂占用时会失败。 */
+function remove(path: string): boolean {
+	try {
+		rmSync(path, { force: true });
+		return true;
+	} catch {
+		return false;
 	}
 }
 

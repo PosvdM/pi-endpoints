@@ -102,9 +102,6 @@ const DATE_SUFFIX = /-(20\d{6}|\d{4}-\d{2}-\d{2})$/;
 const VARIANT_SUFFIX = /-(reversed|thinking|preview|latest)$/;
 const FREE_SUFFIX = /-free$/;
 
-/** 名称带 `-free` 后缀的免费模型。参数和去掉后缀的同名模型一样，价格不一样。 */
-export const isFreeModel = (id: string): boolean => FREE_SUFFIX.test(id);
-
 /**
  * 按顺序给出用来查 pi 自带目录的 id：原样、去掉 `codex/` 这类前缀，
  * 再依次去掉免费、档位、日期和变体后缀。
@@ -129,6 +126,11 @@ export function candidateIds(id: string): string[] {
 		}
 	}
 	return result;
+}
+
+/** 名称带 `-free` 后缀的免费模型，后面还可以有档位等其他后缀。参数和去掉后缀的同名模型一样，价格不一样。 */
+export function isFreeModel(id: string): boolean {
+	return candidateIds(id).some((candidate) => FREE_SUFFIX.test(candidate));
 }
 
 function findIn(provider: string, ids: string[]): BuiltinModel | undefined {

@@ -428,6 +428,9 @@ describe("models.dev 层", () => {
 		const opus = resolveModel(service(), { id: "claude-opus-5-5-free" }, catalog([]));
 		expect(opus).toMatchObject({ builtin: "anthropic/claude-opus-5-5", cost: { value: free, source: "default" } });
 		expect(resolveModel(service({ overrides: { "claude-opus-5-5-free": { cost: cost(1) } } }), { id: "claude-opus-5-5-free" }, catalog([])).cost.value).toEqual(cost(1));
+		// -free 后面还有别的后缀时也一样。
+		expect(resolveModel(service(), { id: "claude-opus-5-5-free-high" }, catalog([]))).toMatchObject({ builtin: "anthropic/claude-opus-5-5", cost: { value: free } });
+		expect(resolveModel(service(), { id: "x/exact-9-free-high" }, catalog([])).cost.value.input).toBe(1);
 		expect(resolveModel(service(), { id: "x/exact-9-free" }, catalog([])).cost.value.input).toBe(1);
 	});
 

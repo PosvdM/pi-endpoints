@@ -632,11 +632,15 @@ export class Endpoints {
 				saveConfig(files.config);
 			}
 
-			if (renamed && previousName !== undefined) {
-				renameNotified(previousName, service.name);
-				const error = this.errors.get(previousName);
-				this.errors.delete(previousName);
-				if (error) this.errors.set(service.name, error);
+			if (renamed) {
+				// 别的 pi 删掉的服务，刷新错误还留在本进程里，不能算到同名的新服务上。
+				this.errors.delete(service.name);
+				if (previousName !== undefined) {
+					renameNotified(previousName, service.name);
+					const error = this.errors.get(previousName);
+					this.errors.delete(previousName);
+					if (error) this.errors.set(service.name, error);
+				}
 			}
 			if (moved) this.errors.delete(service.name);
 			return service;
