@@ -135,20 +135,22 @@ export interface FetchCatalogOptions {
 	signal?: AbortSignal;
 	/** 代替全局 `fetch`，Roam 用它限制请求只能发到服务地址下。 */
 	fetch?: typeof globalThis.fetch;
+	/** 处理放进 `CatalogError.body` 的服务端原文，在截断之前调用。Roam 用它去掉密钥，截断后可能只剩半个密钥，无法识别。 */
+	cleanBody?: (body: string) => string;
 }
 
 async function getJson(url: string, apiKey: string, headers: Record<string, string>, options: FetchCatalogOptions) {
-	const { signal, fetch = globalThis.fetch } = options;
+	const { signal, fetch = globalThis.fetch, cleanBody = (body: string) => body } = options;
 	const response = await fetch(url, {
 		headers: { ...headers, Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
 		signal,
 	});
 	const body = await response.text();
-	if (!response.ok) throw new CatalogError(`${url} 返回 ${response.status}`, response.status, body.slice(0, 2000));
+	if (!response.ok) throw new CatalogError(`${url} 返回 ${response.status}`, response.status, cleanBody(body).slice(0, 2000));
 	try {
 		return JSON.parse(body) as unknown;
 	} catch {
-		throw new CatalogError(`${url} 返回的不是 JSON`, response.status, body.slice(0, 2000));
+		throw new CatalogError(`${url} 返回的不是 JSON`, response.status, cleanBody(body).slice(0, 2000));
 	}
 }
 

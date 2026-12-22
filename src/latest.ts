@@ -1,6 +1,6 @@
 import type { Catalog } from "./catalog.ts";
-import { type LatestResult, pickLatest } from "./family.ts";
-import { isChatModel, resolveModel } from "./resolve.ts";
+import { type LatestResult, mayReplace, pickLatest } from "./family.ts";
+import { isChatModel, resolveModel, serverHidden } from "./resolve.ts";
 import type { ServiceConfig } from "./service.ts";
 
 /**
@@ -12,4 +12,13 @@ export function latestFor(service: ServiceConfig, catalog: Catalog): LatestResul
 	const candidates = models.filter((model) => !model.hidden && isChatModel(model)).map((model) => model.id);
 	const result = pickLatest(service.enabled, candidates, catalog.models.map((model) => model.id));
 	return result.replacements.length ? result : undefined;
+}
+
+/**
+ * 拿到 models.dev 后有没有可能算出替换，用来决定要不要下载它。保守判断（`mayReplace()`）：候选只去掉不依赖 models.dev 的
+ * 隐藏模型（`serverHidden()`），不用 models.dev 已有的分类，分类变了也能重新下载。
+ */
+export function mayHaveLatest(service: ServiceConfig, catalog: Catalog): boolean {
+	const candidates = catalog.models.filter((model) => !serverHidden(model)).map((model) => model.id);
+	return mayReplace(service.enabled, candidates, catalog.models.map((model) => model.id));
 }

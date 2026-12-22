@@ -79,13 +79,16 @@ export function newestFirst(a, b) {
 	return a.id.localeCompare(b.id);
 }
 
+/** 看不出前缀的模型归到这一组。 */
+export const OTHER_PREFIX = "其他";
+
 /**
  * 模型 id 的前缀：去掉 / 之前的部分，取第一段，去掉末尾的版本号，如 gpt-6.1-sol → gpt、qwen3-coder → qwen。
  * @param {string} id
  */
 export function prefixOf(id) {
 	const head = id.slice(id.lastIndexOf("/") + 1).split(/[-_.]/)[0].replace(/\d+$/, "").toLowerCase();
-	return head || "其他";
+	return head || OTHER_PREFIX;
 }
 
 // 分组和前缀按钮的顺序：这几家按固定顺序排在前面，其余前缀按字母序排在后面。

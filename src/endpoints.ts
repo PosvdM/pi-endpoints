@@ -26,11 +26,11 @@ import {
 	type StateFile,
 } from "./config.ts";
 import { replaceModels } from "./defaults.ts";
-import { type LatestResult, mayReplace, type Replacement } from "./family.ts";
+import type { LatestResult, Replacement } from "./family.ts";
 // 注入 pi 自带的模型目录和 models.dev 文件的位置，要在读取它们之前执行。
 import "./host-pi.ts";
 import { generateImages, IMAGE_API } from "./images.ts";
-import { latestFor } from "./latest.ts";
+import { latestFor, mayHaveLatest } from "./latest.ts";
 import { hasModelsDevData, loadModelsDev, updateModelsDev } from "./modelsdev.ts";
 import { hostSupportsNativePersistent, PERSISTENT_LEVEL, persistentEffortForModel, pickPersistentFallbackEffort } from "./persistent.ts";
 import {
@@ -39,7 +39,6 @@ import {
 	type ResolvedModel,
 	resolveModel,
 	resolveService,
-	serverHidden,
 	SUPPORTED_APIS,
 	toProviderModel,
 	usesFallback,
@@ -276,16 +275,13 @@ export class Endpoints {
 	}
 
 	/**
-	 * 开关关着的服务在拿到 models.dev 后有没有可能算出替换，前提同 `planLatest()`。保守判断（`mayReplace()`）：
-	 * 候选只去掉不依赖 models.dev 的隐藏模型（`serverHidden()`），不用 models.dev 已有的分类，分类变了也能重新下载。
+	 * 开关关着的服务在拿到 models.dev 后有没有可能算出替换，前提同 `planLatest()`，判断方法见 `mayHaveLatest()`。
 	 * 可能有替换时才需要 models.dev 来排除非对话模型，目录里没有候选新版的服务不触发下载。
 	 */
 	private mayHaveUpdates(service: ServiceConfig): boolean {
 		if (service.latestPerFamily || service.disabled || service.enabled.length === 0) return false;
 		const catalog = latestCatalog(service, this.cache[service.name]);
-		if (!catalog) return false;
-		const candidates = catalog.models.filter((model) => !serverHidden(model)).map((model) => model.id);
-		return mayReplace(service.enabled, candidates, catalog.models.map((model) => model.id));
+		return catalog !== undefined && mayHaveLatest(service, catalog);
 	}
 
 	/**

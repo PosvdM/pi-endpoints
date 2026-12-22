@@ -11,13 +11,8 @@ export type Vendor = "anthropic" | "openai" | "google" | "xai";
  */
 const RESELLERS = new Set([
 	"kimi-coding",
-	"qwen-token-plan",
-	"qwen-token-plan-cn",
-	"qwen-token-plan-individual",
-	"xiaomi-token-plan-ams",
-	"xiaomi-token-plan-cn",
-	"xiaomi-token-plan-sgp",
 	"zai-coding-cn",
+	"google-ai-ultra",
 	"amazon-bedrock",
 	"azure",
 	"cloudflare-ai-gateway",
@@ -39,6 +34,11 @@ const RESELLERS = new Set([
 	"cerebras",
 ]);
 
+/** 名字里有 token-plan 或 coding-plan 的都是订阅套餐，自带目录增加新的地区或版本时不用改名单。 */
+const PLAN = /(^|-)(token|coding)-plan(-|$)/;
+
+const isReseller = (provider: string): boolean => RESELLERS.has(provider) || PLAN.test(provider);
+
 /** pi 自带目录，按服务商分组。 */
 export type BuiltinCatalog = Map<string, BuiltinModel[]>;
 
@@ -58,7 +58,7 @@ function catalog(): BuiltinCatalog {
 
 /** 查找时会用到这个服务商的目录：模型原厂、其他直营服务商，以及只用来抄 compat 的 openai-codex。 */
 export function usesBuiltinProvider(provider: string): boolean {
-	return provider === "openai-codex" || !RESELLERS.has(provider);
+	return provider === "openai-codex" || !isReseller(provider);
 }
 
 /** 测试用：换掉 pi 自带目录。 */
@@ -145,7 +145,7 @@ export function findBuiltin(id: string, vendor?: Vendor): BuiltinModel | undefin
 		if (match) return match;
 	}
 	for (const provider of catalog().keys()) {
-		if (provider === vendor || RESELLERS.has(provider)) continue;
+		if (provider === vendor || isReseller(provider)) continue;
 		const match = findIn(provider, ids);
 		if (match) return match;
 	}
