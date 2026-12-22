@@ -18,6 +18,20 @@ export function serviceGroups(services, parked) {
 	return [services.filter((item) => !parked.get(item.name)), services.filter((item) => parked.get(item.name))];
 }
 
+/**
+ * 服务名下方的一行：已启用的对话模型和已添加的图像模型的数量。只有图像模型时不显示“0 个已启用”。
+ * @param {Service} item
+ */
+function summary(item) {
+	if (item.status?.disabled) return "已停用";
+	const enabled = item.models.filter((model) => model.enabled).length;
+	const images = item.images?.length ?? 0;
+	const parts = [];
+	if (enabled || !images) parts.push(`${enabled} 个已启用`);
+	if (images) parts.push(`${images} 个图像模型`);
+	return parts.join(" · ");
+}
+
 /** @param {Service} item */
 const statusClass = (item) => (item.status?.disabled ? "" : item.status?.error ? "err" : item.status?.registered ? "on" : "");
 
@@ -55,7 +69,7 @@ export function Nav({ store, services, parked, current, onSelect, onAdd }) {
 				<div class="title"><span class="name">${item.displayName || item.name}</span>${updates.length
 					? html`<span class="tag accent new" title=${`${updates.length} 个已启用模型有新版`}>有新版</span>`
 					: null}</div>
-				<div class="sub">${item.status?.disabled ? "已停用" : `${item.models.filter((model) => model.enabled).length} 个已启用`}</div>
+				<div class="sub">${summary(item)}</div>
 			</span>
 			<input type="checkbox" class="switch" title=${disabled ? "启用服务" : "停用服务"} checked=${!disabled} onClick=${(/** @type {Event} */ event) => event.stopPropagation()} onChange=${toggle} />
 		</div>`;

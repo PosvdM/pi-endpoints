@@ -129,6 +129,8 @@ describe("每系最新", () => {
 	it("开启时立即按缓存的目录调整，开关和启用列表一起保存、只注册一次，保留旧 id 的手动设置", async () => {
 		const { endpoints, providers, registrations } = await setup(["gpt-6.1-sol", "other"], ["gpt-6.1-sol", "gpt-6.2-sol", "other"]);
 		endpoints.setOverride("cpa", "gpt-6.1-sol", { contextWindow: 1000 });
+		// 新版已有自己的手动设置，不用旧版的。
+		endpoints.setOverride("cpa", "gpt-6.2-sol", { maxTokens: 2000 });
 		expect(readConfig().services[0].latestPerFamily).toBeUndefined();
 
 		const before = registrations();
@@ -136,7 +138,7 @@ describe("每系最新", () => {
 		expect(registrations()).toBe(before + 1);
 		const saved = readConfig().services[0];
 		expect(saved).toMatchObject({ latestPerFamily: true, enabled: ["gpt-6.2-sol", "other"], overrides: { "gpt-6.1-sol": { contextWindow: 1000 } } });
-		expect(saved.overrides["gpt-6.2-sol"]).toBeUndefined();
+		expect(saved.overrides["gpt-6.2-sol"]).toEqual({ maxTokens: 2000 });
 		expect(providers.get("cpa")?.models?.map((model) => model.id)).toEqual(["gpt-6.2-sol", "other"]);
 
 		// 编辑服务设置时沿用原值。
@@ -170,7 +172,7 @@ describe("每系最新", () => {
 		expect(registrations()).toBe(before);
 		expect(notes).toEqual(["cpa：gpt-6.1-sol → gpt-6.2-sol 已写入配置，新会话生效，当前 pi 用 /reload"]);
 
-		// 本进程之后经过 beginChange() 的修改读到新配置。
+		// 本进程之后的修改读到新配置。
 		endpoints.setOverride("cpa", "gpt-6.2-sol", { contextWindow: 1000 });
 		expect(endpoints.service("cpa")?.enabled).toEqual(["gpt-6.2-sol"]);
 	});
@@ -208,6 +210,37 @@ describe("每系最新", () => {
 		expect(b?.apiKey).toBe("k2");
 		expect(b?.models?.[0].headers).toEqual({ "x-test": "new" });
 		expect(endpoints.apiKey("b")).toBe("k2");
+	});
+
+	it("新版缺参数时沿用旧版的手动设置，名称除外，并在提示里说明", async () => {
+		const { endpoints, providers, catalogs, refreshModels } = await setup(["gpt-6.1-sol", "m-1", "k-1"], ["gpt-6.1-sol", "m-1", "k-1"], { on: true });
+		const notes: string[] = [];
+		endpoints.notify = (message) => notes.push(message) > 0;
+		endpoints.setOverride("cpa", "gpt-6.1-sol", { name: "旧版", contextWindow: 1000, maxTokens: 100 });
+		// 只改了名称时没有可以沿用的。
+		endpoints.setOverride("cpa", "m-1", { name: "旧版" });
+		catalogs["cpa.test"].ids = ["gpt-6.2-sol", "m-2", "k-2"];
+		expect(await endpoints.refreshForPage("cpa")).toBeUndefined();
+		const { overrides, enabled } = readConfig().services[0];
+		expect(enabled).toEqual(["gpt-6.2-sol", "m-2", "k-2"]);
+		expect(overrides).toEqual({ "gpt-6.1-sol": { name: "旧版", contextWindow: 1000, maxTokens: 100 }, "gpt-6.2-sol": { contextWindow: 1000, maxTokens: 100 }, "m-1": { name: "旧版" } });
+		expect(providers.get("cpa")?.models?.[0]).toMatchObject({ id: "gpt-6.2-sol", name: "gpt-6.2-sol", contextWindow: 1000, maxTokens: 100 });
+		expect(notes).toEqual([expect.stringContaining("。gpt-6.2-sol 缺参数，已沿用旧版的手动设置")]);
+
+		// pi 联网刷新时只写磁盘，同样沿用。
+		catalogs["cpa.test"].ids = ["gpt-6.3-sol", "m-2", "k-2"];
+		await refreshModels();
+		expect(readConfig().services[0].overrides["gpt-6.3-sol"]).toEqual({ contextWindow: 1000, maxTokens: 100 });
+		expect(notes.at(-1)).toContain("gpt-6.3-sol 缺参数");
+	});
+
+	it("新版能查到参数时不沿用旧版的手动设置", async () => {
+		const providers = { openai: { "dev-chat-2": { type: "chat", limit: { context: 9000, output: 900 } } } };
+		writeFileSync(join(temp.dir, "endpoints-modelsdev.json"), JSON.stringify({ version: 1, fetchedAt: Date.now(), checkedAt: Date.now(), providers }));
+		const { endpoints } = await setup(["dev-chat-1"], ["dev-chat-1", "dev-chat-2"]);
+		endpoints.setOverride("cpa", "dev-chat-1", { contextWindow: 1000 });
+		expect(await endpoints.applyLatestOnce("cpa")).toEqual([{ from: "dev-chat-1", to: "dev-chat-2" }]);
+		expect(readConfig().services[0].overrides).toEqual({ "dev-chat-1": { contextWindow: 1000 } });
 	});
 
 	it("打开开关时保存失败：内存里的开关和启用列表不变，不注册", async () => {

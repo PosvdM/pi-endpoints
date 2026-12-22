@@ -1,7 +1,7 @@
 // 本地假服务：返回可替换的模型目录，记下收到的每个请求。
 
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { listenOnRandomPort } from "../../src/web/listen.ts";
 
 export interface Received {
 	readonly method: string;
@@ -33,9 +33,9 @@ export async function fakeService(models: Record<string, unknown>[] = []): Promi
 			json(response, 404, { error: { message: "not found" } });
 		});
 	});
-	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const port = await listenOnRandomPort(server);
 	const service: FakeService = {
-		address: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+		address: `http://127.0.0.1:${port}`,
 		requests,
 		models,
 		answer: undefined,

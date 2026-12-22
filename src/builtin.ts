@@ -100,10 +100,11 @@ export function vendorOf(id: string, ownedBy?: string): Vendor | undefined {
 const LEVEL_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/;
 const DATE_SUFFIX = /-(20\d{6}|\d{4}-\d{2}-\d{2})$/;
 const VARIANT_SUFFIX = /-(reversed|thinking|preview|latest)$/;
+const FREE_SUFFIX = /-free$/;
 
 /**
  * 按顺序给出用来查 pi 自带目录的 id：原样、去掉 `codex/` 这类前缀，
- * 再依次去掉档位、日期和变体后缀。
+ * 再依次去掉免费、档位、日期和变体后缀。
  */
 export function candidateIds(id: string): string[] {
 	const result: string[] = [];
@@ -115,7 +116,7 @@ export function candidateIds(id: string): string[] {
 	add(current);
 	for (let changed = true; changed; ) {
 		changed = false;
-		for (const pattern of [LEVEL_SUFFIX, DATE_SUFFIX, VARIANT_SUFFIX]) {
+		for (const pattern of [FREE_SUFFIX, LEVEL_SUFFIX, DATE_SUFFIX, VARIANT_SUFFIX]) {
 			const next = current.replace(pattern, "");
 			if (next !== current) {
 				current = next;
@@ -125,6 +126,11 @@ export function candidateIds(id: string): string[] {
 		}
 	}
 	return result;
+}
+
+/** 名称带 `-free` 后缀的免费模型，后面还可以有档位等其他后缀。参数和去掉后缀的同名模型一样，价格不一样。 */
+export function isFreeModel(id: string): boolean {
+	return candidateIds(id).some((candidate) => FREE_SUFFIX.test(candidate));
 }
 
 function findIn(provider: string, ids: string[]): BuiltinModel | undefined {

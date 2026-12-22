@@ -21,8 +21,22 @@ describe("npm 包同时是 pi 扩展和 Roam 插件", () => {
 	it("pi 和 Roam 都是可选的 peer，安装一边不会带上另一边", () => {
 		for (const name of Object.keys(manifest.peerDependencies)) {
 			expect(manifest.peerDependenciesMeta[name]).toEqual({ optional: true });
-			expect(manifest.dependencies).not.toHaveProperty(name);
+			expect(manifest.dependencies ?? {}).not.toHaveProperty(name);
 		}
+	});
+
+	it("管理页的第三方模块随包发布，和 devDependencies 里的版本一致，并带上许可证", () => {
+		const read = (path: string) => readFileSync(join(root, path), "utf8").replaceAll("\r\n", "\n");
+		for (const [file, source] of [
+			["preact.js", "preact/dist/preact.mjs"],
+			["hooks.js", "preact/hooks/dist/hooks.mjs"],
+			["htm.js", "htm/dist/htm.module.js"],
+			["LICENSE-preact", "preact/LICENSE"],
+			["LICENSE-htm", "htm/LICENSE"],
+		]) {
+			expect(read(`src/web/vendor/${file}`) === read(`node_modules/${source}`), `${file} 和 ${source} 不一致，升级后要重新复制`).toBe(true);
+		}
+		expect(manifest.dependencies).toBeUndefined();
 	});
 
 	// 手动放进插件目录的包没有 node_modules，Roam 部分只能导入 Roam 提供的包、Node 自带模块和包内文件。

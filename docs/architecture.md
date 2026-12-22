@@ -12,6 +12,7 @@
 | `src/notify.ts` | 判断会话能不能显示提示（含 pi-web-ui 的 headless 界面），记下进程内能显示提示的会话；替插件实例提示时先用它自己的会话，再用同一个 ModelRuntime 上能显示的会话。 |
 | `src/config.ts` | 配置、密钥、目录缓存、models.dev 和插件状态五个文件的路径和读写，密钥、缓存和状态文件的类型；决定交给 pi 的 `apiKey` 写法。 |
 | `src/service.ts` | 服务配置的类型和纯函数：规范化地址、按协议拼接地址、检查用户填写的地址。不读文件，也不依赖 pi。 |
+| `src/config-lock.ts` | 修改配置文件用的跨进程锁 `withConfigLock()`。见[并发和过期数据](#并发和过期数据)。 |
 | `src/json-file.ts` | 读写 JSON 文件，写入时先写临时文件再改名。 |
 | `src/host-pi.ts` | 把 pi 自带的模型目录和 pi 配置目录里的 models.dev 文件接到共用逻辑上，由 `src/endpoints.ts` 导入。见[共用代码](#共用代码)。 |
 | `src/catalog.ts` | 请求和解析服务端模型目录。 |
@@ -22,29 +23,37 @@
 | `src/images.ts` | 图像模型的请求实现 `generateImages()`：组装 `/v1/images/generations` 的请求，把响应转成 pi 的 `AssistantImages`。见[图像模型](#图像模型)。 |
 | `src/defaults.ts` | 用 pi 的 `SettingsManager` 读写 pi 的默认模型，把默认模型和 Ctrl+P 列表里的旧模型换成新模型；这些读改写在进程内排队执行。 |
 | `src/family.ts` | “每系最新”的纯函数：从模型 id 认出系列和版本，算出要启用的新版和要停用的旧版。 |
-| `src/latest.ts` | 按目录和模型类型选出候选，调用 `pickLatest()` 算出一个服务的替换；`mayHaveLatest()` 判断值不值得为此下载 models.dev。 |
+| `src/latest.ts` | 按目录和模型类型选出候选，调用 `pickLatest()` 算出一个服务的替换；`mayHaveLatest()` 判断值不值得为此下载 models.dev；`carryOverrides()` 让缺参数的新版沿用旧版的手动设置。 |
 | `src/endpoints.ts` | `Endpoints` 类，持有全部状态，负责注册和注销服务商、刷新目录、执行“每系最新”和新版提醒、判断是否需要 models.dev、修改配置；注册模型时按宿主能力决定是否为符合条件的 Astra 补充原生 `persistent` 映射。 |
 | `src/commands.ts` | `/endpoints` 命令：启动管理页并打开浏览器，有待处理的新版时在网址里带上服务名。`browserCommand()` 给出打开浏览器的命令，网址整个作为一个参数：Windows 上用 `rundll32 url.dll,FileProtocolHandler`，不经过 `cmd /c start`，否则 cmd 把网址里的 `&` 当成命令分隔符。 |
 | `src/persistent.ts` | Astra Persistent 模式：模型支持条件判断、宿主原生 `persistent` 档位探测、`/persistent` 命令与原生思考档位协同、单轮 24 小时时间预算与 12 小时刷新（`PersistentTurnTracker`），以及 `before_provider_request` 请求体改造与状态隔离。见[Persistent 模式](#persistent-模式)。 |
 | `src/version.ts` | 插件版本号，以及到 npm 检查有没有新版本。 |
 | `src/web/server.ts` | 管理页的 HTTP 服务和接口，提供页面、页面脚本和第三方模块。 |
+| `src/web/listen.ts` | 在随机端口监听，避开浏览器和 `fetch` 禁止访问的端口（如 6667）。 |
 | `src/web/page.html` | 管理页的 HTML 外壳：token、样式表、import map 和入口脚本。 |
 | `src/web/app/` | 管理页前端，Preact + htm 写的 ES 模块，没有构建步骤。各文件的分工见[前端结构](#前端结构)。 |
+| `src/web/vendor/` | 管理页用的第三方模块（preact、preact/hooks、htm）和它们的许可证，从 npm 包原样复制。见[依赖和导入](#依赖和导入)。 |
 
 ## 数据流
 
 1. 插件加载时，`Endpoints` 读取 `endpoints.json`、`endpoints-auth.json`、`endpoints-cache.json` 和 `endpoints-modelsdev.json`，对每个服务调用 `register()`，不访问网络。配置或密钥文件读不了时，把原因记在 `loadError`，按空配置继续加载，命令照常注册。
 2. `register()` 用 `resolveService()` 合并出所有模型，筛出已启用的对话模型，加上已添加的图像模型，调用 `pi.registerProvider(name, ProviderConfig)`。服务没有密钥，或者对话模型和图像模型都没有时改为注销。
 3. pi 调用服务商的 `refreshModels` 时（交互模式和 RPC 模式启动后、打开 `/model` 时），如果 `context.allowNetwork` 为真，就请求服务端目录、写缓存、执行[每系最新](#每系最新)（只改磁盘）和[新版提醒](#新版提醒)，然后按内存里的配置返回模型列表，由 pi 替换已注册的模型。目录请求结束后（成功或失败），在后台调用 `Endpoints.updateModelsDev()`，不等它完成；拿到新的 models.dev 数据后调用 `registerAll()`。`registerProvider` 会让 pi 以 `allowNetwork: false` 再调用一次 `refreshModels`，这时不刷新目录，也不会再触发 models.dev 更新，所以不会循环。
-4. 管理页的 `refresh`（包括打开页面时的后台刷新）和新建服务时的首次刷新调用 `refreshForPage()`：先像修改操作一样调用 `beginChange()` 重新读取三个文件，目录请求结束后同样更新 models.dev，但等它完成，再执行每系最新（请求带 `latestPerFamily: false` 时跳过），最后全量注册一次，然后返回状态。
-5. 管理页和命令的修改都经过 `Endpoints` 的方法。每个方法先调用 `beginChange()` 重新读取配置、密钥和目录缓存三个文件，在最新内容上改动、保存，再调用 `registerAll()` 重新注册。
+4. 管理页的 `refresh`（包括打开页面时的后台刷新）和新建服务时的首次刷新调用 `refreshForPage()`：先调用 `reload()` 重新读取三个文件，目录请求结束后同样更新 models.dev，但等它完成，再执行每系最新（请求带 `latestPerFamily: false` 时跳过），最后全量注册一次，然后返回状态。
+5. 管理页和命令的修改都经过 `Endpoints` 的方法。除“每系最新”的入口外，都经过 `change()`：持有跨进程的锁，重新读取配置、密钥和目录缓存三个文件，在这份快照上改动、保存，成功后把快照换进内存，释放锁，再调用 `registerAll()` 重新注册。中途出错时内存不变，也不注册。
 
 ## 并发和过期数据
 
 - 可能同时运行多个 pi，各自持有一份内存里的配置。修改前重新读文件，避免用一份旧内容整份覆盖另一个 pi 刚写入的修改。别的 pi 已注册的服务商不会自动更新，要运行 `/reload`。
-- 配置或密钥文件损坏时，`beginChange()` 拒绝修改，免得用空配置覆盖用户待修的文件。
+- 对配置、密钥、目录缓存和状态文件的“读、改、写”都放在 `withConfigLock()` 里，多个 pi 一个接一个执行，新增修改路径时同样要放进去。锁是独占创建的 `endpoints.lock`：
+  - 持锁期间只能有同步操作，不能等网络。等锁会阻塞当前进程，每 20 毫秒重试一次，超过 8 秒（`WAIT_MS`）报错，不修改文件。
+  - 锁文件超过 5 秒（`STALE_MS`）没有释放时，视为持有它的进程已经崩溃，由等锁的进程清掉。清理前先独占创建 `endpoints.lock.break` 并再检查一次，免得误删别的进程刚建好的锁。
+  - `endpoints-modelsdev.json` 每次整份替换，不加锁。pi 的 `settings.json` 由 `SettingsManager` 加锁，见[pi 默认模型](#pi-默认模型)。
+- 改名涉及三个文件，不能一起提交，以 `endpoints.json` 为准：`saveRenamed()` 先把密钥和目录复制到新名下，再保存配置，最后删除旧名下的。任何一步失败或进程中途退出，配置里的服务都能找到自己的密钥。配置保存失败时去掉新名下的副本；保存之后清理旧名失败时忽略。
+- 删除服务时，配置保存成功就算删除，之后清理密钥或缓存失败时照常注销，再报错。清理失败留下的密钥不属于任何服务，新建或改名到这个名字时先清掉，免得把旧密钥发到新服务的地址。
+- 配置或密钥文件损坏时，`readSnapshot()` 抛出错误，拒绝修改，免得用空配置覆盖用户待修的文件。
 - `refresh()` 的请求完成后，先用 `isCurrent()` 确认服务还在、地址没变，再写缓存和错误记录。否则请求期间删除、改名或改地址的服务会被写回过期的目录。
-- “每系最新”在目录请求之后修改配置，同样要防过期数据：`planFromFiles()` 在重新读取的文件快照上计算，并核对缓存里目录的来源地址（`Catalog.baseUrl`）和快照里的服务地址一致。没有变化时不写文件；配置或密钥文件损坏时不修改，内存状态不变，也不让刷新失败。目录缓存读取或解析失败时按没有缓存处理（缓存可以重建），显式刷新照常联网并重写缓存。pi 联网刷新时只保存快照里的配置，不把快照换进内存；管理页刷新是用户的显式操作，开始时就用 `beginChange()` 重新加载（配置或密钥文件读不了时拒绝并报错，内存不变），迁移时先保存成功，再把快照换进内存，最后全量注册，让所有服务的注册和内存一致。打开开关同样在快照上修改，保存成功后才换进内存。详见“每系最新”的[执行时机](#执行时机)。
+- “每系最新”在目录请求之后修改配置，同样要防过期数据：`planFromFiles()` 在重新读取的文件快照上计算，并核对缓存里目录的来源地址（`Catalog.baseUrl`）和快照里的服务地址一致。没有变化时不写文件；配置或密钥文件损坏时不修改，内存状态不变，也不让刷新失败。目录缓存读取或解析失败时按没有缓存处理（缓存可以重建），显式刷新照常联网并重写缓存。pi 联网刷新时只保存快照里的配置，不把快照换进内存；管理页刷新是用户的显式操作，开始时就用 `reload()` 重新加载（配置或密钥文件读不了时拒绝并报错，内存不变），迁移时先保存成功，再把快照换进内存，最后全量注册，让所有服务的注册和内存一致。打开开关同样在快照上修改，保存成功后才换进内存。详见“每系最新”的[执行时机](#执行时机)。
 - `refresh()` 自带 15 秒超时，并和调用方的 signal 合并。命令里的 `ctx.signal` 在 agent 空闲时为空，不能依赖它。
 
 ## 注册方式
@@ -117,7 +126,7 @@ pi 的 Anthropic 实现按模型能力和请求内容生成 beta 列表（如 `m
 - `disabled: true` 表示停用整个服务，不注册到 pi，其余字段照常保存。服务启用时不写这个字段。编辑服务设置时沿用原值，只有 `setServiceDisabled()` 修改它。
 - `latestPerFamily: true` 表示开启[每系最新](#每系最新)。没开启时不写这个字段。新建服务时按 `saveService` 收到的值保存（不传时关闭）；编辑服务设置时沿用原值，之后只有 `setLatestPerFamily()` 修改它。
 - `images` 是已添加的[图像模型](#图像模型) ID，和 `enabled` 分开。没有时不写这个字段，删到一个不剩时去掉。只有 `setImageModel()` 修改它，编辑服务设置和改名时沿用原值。`normalizeService()` 原样保留这个字段交给校验，所以内存里可能是手工写坏的值：读取一律经过 `imageIds()`（只取字符串项）；写坏时 `setImageModel()` 拒绝修改，`imageModels()` 不生成图像模型，`refreshModels` 也就不会把坏的 ID 发布给 pi。
-- 服务配置由 `serviceProblem()` 校验：服务名、`http(s)` 地址、`defaultApi` 属于 `SUPPORTED_APIS`、`apiKeyEnv` 是合法的环境变量名、`images` 是不重复、首尾没有空格的非空字符串数组、请求头的值都是字符串。手工写坏的服务不注册，原因显示在状态里。
+- 服务配置由 `serviceProblem()` 校验：服务名、`http(s)` 地址、`defaultApi` 属于 `SUPPORTED_APIS`、`apiKeyEnv` 是合法的环境变量名、`images` 是不重复、首尾没有空格的非空字符串数组、请求头的值都是字符串。手工写坏的服务不注册。`status()` 每次按当前配置检查，把原因放在 `error` 里，配置修好后随即消失；没有配置问题时 `error` 是最近一次刷新目录失败的原因。
 
 `endpoints-auth.json` 的格式是 `{ "<服务名>": { "apiKey": "..." } }`。在 macOS 和 Linux 上写入时把权限设为 600。
 
@@ -230,7 +239,7 @@ compat 不从 models.dev 取。
 
 `src/host-pi.ts` 用 `@earendil-works/pi-ai/providers/all` 的 `getBuiltinModels()` 提供目录。它是同步函数，插件加载时就能调用；`ctx.modelRegistry` 只在命令和事件里才有，赶不上启动时注册。代价是拿不到 pi 从 pi.dev 下载的较新目录。
 
-`candidateIds()` 依次给出要查的 id：原样；去掉最后一个 `/` 之前的前缀；再反复去掉档位后缀（`-high` 等）、日期后缀（`-20250929` 等）和变体后缀（`-reversed`、`-thinking`、`-preview`、`-latest`）。
+`candidateIds()` 依次给出要查的 id：原样；去掉最后一个 `/` 之前的前缀；再反复去掉免费后缀（`-free`）、档位后缀（`-high` 等）、日期后缀（`-20250929` 等）和变体后缀（`-reversed`、`-thinking`、`-preview`、`-latest`）。
 
 `findBuiltin()` 先在原厂服务商里找，再在其他服务商里找，但跳过 `isReseller()` 认定的服务商：转卖别家模型的（openrouter、github-copilot 等）和订阅套餐（`qwen-token-plan*`、`kimi-coding` 等），它们的参数和原厂不一定一致。名字含 `token-plan` 或 `coding-plan` 的自动跳过，其余的要列进 `RESELLERS`。Roam 的自带目录增加服务商时，`test/roam/server.test.ts` 会失败，提醒判断它属于哪一类。
 
@@ -263,7 +272,7 @@ compat 只从原厂在 pi 自带目录里的同名条目抄，不从服务端目
 
 ### 价格
 
-取值顺序是：手动设置 → 按原厂从 pi 自带目录抄的官方 API 价格 → models.dev → 0。服务端目录不提供价格。在 pi 自带目录里，GPT 一律找 `openai`，不找订阅版；原厂不明时（如 DeepSeek）不从 pi 自带目录抄价格。
+取值顺序是：手动设置 → 按原厂从 pi 自带目录抄的官方 API 价格 → models.dev → 0。服务端目录不提供价格。在 pi 自带目录里，GPT 一律找 `openai`，不找订阅版；原厂不明时（如 DeepSeek）不从 pi 自带目录抄价格。带 `-free` 后缀的模型去掉后缀才匹配上时，匹配到的是收费版，只用它的其他参数，不用它的价格。
 
 ### 思考档位
 
@@ -316,7 +325,7 @@ compat 只从原厂在 pi 自带目录里的同名条目抄，不从服务端目
 4. 已启用的成员里有最新版时，被取代的成员都换成它；否则，已启用的成员里还有既不是最新版、又不被取代的（比最新版还新，或者同版本但在目录里被隐藏）时整个系列不动，免得降级；都被取代时启用最新版里的一个：有带日期的选它（第 2 步只留了日期最新的），否则选不带日期的，几个都不带日期时选在目录中排在前面的。
 5. 新版放在第一个被停用的旧版原来的位置。
 
-不属于任何系列的已启用模型不动。返回的 `replacements` 列出每个被停用的旧版和替换它的新版，为空表示没有变化。旧 id 的 `overrides` 留在配置里，不复制给新 id。
+不属于任何系列的已启用模型不动。返回的 `replacements` 列出每个被停用的旧版和替换它的新版，为空表示没有变化。旧 id 的 `overrides` 留在配置里。`applyPlan()` 把替换写进快照时调用 `carryOverrides()`：新 id 的上下文或最大输出取自默认值（`lacksLimits()`，管理页标为“缺参数”）、又没有自己的 `overrides` 时，复制旧 id 的 `overrides`，`name` 除外，并在提示末尾写明；几个旧 id 换成同一个新 id 时，用第一个有 `overrides` 的。其他情况不复制，免得旧版的设置盖住查到的参数。
 
 `planLatest(service, catalog, force)` 只在开关开着或 `force` 为真（[新版提醒](#新版提醒)和 `applyLatestOnce()`）时计算。调用 `pickLatest()` 前检查两项，不满足时跳过：
 
@@ -325,13 +334,13 @@ compat 只从原厂在 pi 自带目录里的同名条目抄，不从服务端目
 
 ### 执行时机
 
-`planFromFiles()` 用 `readFiles()` 读三个文件的快照，在快照上调用 `planLatest()`，有变化时返回改过启用列表的快照。没有变化时不写文件，也不替换内存里的状态，pi 的联网刷新不会变成一次隐式的重新加载。配置或密钥文件读不了时只记下 `loadError`，内存里的配置、密钥和缓存保持原样。
+下面各入口从读快照到保存都持有[跨进程的锁](#并发和过期数据)，等 models.dev 和目录请求时不持有。`planFromFiles()` 用 `readFiles()` 读三个文件的快照，在快照上调用 `planLatest()`，有变化时返回改过启用列表的快照。没有变化时不写文件，也不替换内存里的状态，pi 的联网刷新不会变成一次隐式的重新加载。配置或密钥文件读不了时只记下 `loadError`，内存里的配置、密钥和缓存保持原样。
 
 三个显式入口立即生效，开关和换过的启用列表都只保存一次，最后全量注册一次：
 
 - `setLatestPerFamily(name, on)` 和 `applyLatestOnce(name)` 都经过 `applyLatest()`：先用 `readSnapshot()` 校验磁盘快照（读不了或没有这个服务时报错）。打开开关和只换一次时等 models.dev 更新完（`waitModelsDev(true)`，最多 60 秒；开关还没保存或不改开关，所以不检查 `needsModelsDev()`）。然后重新读一次最新快照，在快照上写开关（只换一次时不写）、调用 `planLatest()`；`saveConfig()` 成功后才用 `commit()` 把快照换进内存，认领 models.dev 的注册，调用一次 `registerAll()`。保存失败时内存不变，也不注册。
 - `applyLatestOnce(name)` 按开关开着时的规则只换一次，不改开关，返回换掉的模型。没有可换的（包括 models.dev 拿不到数据）时返回空数组，不写文件；models.dev 刚更新、还没人为它注册过时照样全量注册一次。
-- `refreshForPage()`：管理页的 `refresh`（包括打开页面时的后台刷新）和新建服务的首次刷新。先 `beginChange()` 重新读取配置、密钥和缓存，配置或密钥文件读不了时抛错，内存不变，不请求目录；pi 联网刷新已经写进磁盘的迁移因此在这里显示出来并在本进程生效。然后刷新目录，等 models.dev 更新完，目录刷新成功、并且选项 `migrate` 不为假时调用 `migrateAndCommit()`。管理页的 `refresh` 请求带 `latestPerFamily: false` 时 `migrate` 为假，这次不执行“每系最新”，即使磁盘上的开关开着：页面拿不准用户是不是要开着（例如开关刚被关掉、写入失败），服务端就不换模型，不管前端的请求怎么交错。这个值怎么算见[管理页](#管理页)的接口说明。新建服务的首次刷新不带这个选项。`migrateAndCommit()` 的做法：先 `saveConfig()`，成功后才用 `commit()` 把快照换进内存。只要载入了快照，不管目录刷新成功与否、有没有迁移，最后都认领 models.dev 的注册并调用一次 `registerAll()`（放在 `finally` 里）。`beginChange()` 换进内存的可能还有别的 pi 改过的其他服务（地址、密钥、请求头），它们的 `refreshModels` 会按内存里的新配置发布模型，只注册目标服务的话，pi 里这些服务还是旧注册，旧密钥会配上新地址，新模型也查不到请求头。
+- `refreshForPage()`：管理页的 `refresh`（包括打开页面时的后台刷新）和新建服务的首次刷新。先 `reload()` 重新读取配置、密钥和缓存，配置或密钥文件读不了时抛错，内存不变，不请求目录；pi 联网刷新已经写进磁盘的迁移因此在这里显示出来并在本进程生效。然后刷新目录，等 models.dev 更新完，目录刷新成功、并且选项 `migrate` 不为假时调用 `migrateAndCommit()`。管理页的 `refresh` 请求带 `latestPerFamily: false` 时 `migrate` 为假，这次不执行“每系最新”，即使磁盘上的开关开着：页面拿不准用户是不是要开着（例如开关刚被关掉、写入失败），服务端就不换模型，不管前端的请求怎么交错。这个值怎么算见[管理页](#管理页)的接口说明。新建服务的首次刷新不带这个选项。`migrateAndCommit()` 的做法：先 `saveConfig()`，成功后才用 `commit()` 把快照换进内存。只要载入了快照，不管目录刷新成功与否、有没有迁移，最后都认领 models.dev 的注册并调用一次 `registerAll()`（放在 `finally` 里）。`reload()` 换进内存的可能还有别的 pi 改过的其他服务（地址、密钥、请求头），它们的 `refreshModels` 会按内存里的新配置发布模型，只注册目标服务的话，pi 里这些服务还是旧注册，旧密钥会配上新地址，新模型也查不到请求头。
 
 pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `migrateOnDisk()`，**只改磁盘**：保存快照里的配置，替换 pi 设置里的旧模型，再提示用户；不改本进程的内存状态，`refreshModels` 照常按内存里的配置返回模型列表，也不重新注册。原因：
 
@@ -339,7 +348,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - pi 1.3 发布 `refreshModels` 的结果时会清空 `Model.headers`，请求时按初次注册的模型查请求头，在这里返回新模型会丢掉它的请求头。
 - 把整份快照换进内存，会连带换入别的 pi 写入的密钥和地址。
 
-新配置在新会话（pi 设置已改）、新子代理、`/reload` 或下次启动时生效；本进程之后任何经过 `beginChange()` 的修改也会读到它。保存失败时放弃，不影响刷新。models.dev 这时通常还在后台更新，本进程没有数据时推迟到下次刷新。
+新配置在新会话（pi 设置已改）、新子代理、`/reload` 或下次启动时生效；本进程之后修改配置或在管理页刷新时也会读到它。保存失败时放弃，不影响刷新。models.dev 这时通常还在后台更新，本进程没有数据时推迟到下次刷新。
 
 换了模型之后，`afterMigration()` 用 `replaceModels()` 替换 pi 设置里的旧模型，再调用 `Endpoints.notify` 提示。只改磁盘时提示“<服务名>：旧 id → 新 id 已写入配置，新会话生效，当前 pi 用 /reload”；显式入口提示“<服务名>：旧 id → 新 id。当前会话请用 /model 切换”，旧 id 从注册里去掉后，正在用它的会话不会自动切换。这两种提示和[新版提醒](#新版提醒)一样用 `warning` 级别：pi 的 `info` 提示会被紧接着的下一条 `info` 覆盖。`notify(message, level)` 由 `src/index.ts` 设置，调用 `src/notify.ts` 的 `notifyFor()`，返回提示有没有显示，调用方据此决定要不要记成已提示：
 
@@ -374,7 +383,9 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 
 ### 已知限制
 
-- 多个 pi 同时修改配置或 pi 设置时，读、改、写之间没有跨进程锁，后写的可能覆盖先写的。所有修改路径都是这样。`endpoints-state.json` 同样不加锁，多个 pi 同时联网刷新时，同一个新版可能各提示一次。
+- 多个 pi 同时修改 pi 设置里的 `enabledModels` 时，后写的可能用自己读到的旧列表覆盖先写的。
+- 新版提醒从读取记录到写入记录之间不持有锁，多个 pi 同时联网刷新时，同一个新版可能各提示一次。
+- 新版沿用旧版的手动设置后，即使之后 models.dev 收录了它的参数，仍以手动设置为准，要用户自己清除。
 - `pi --mode rpc` 下 `ctx.hasUI` 为真，`ctx.ui.notify()` 只是向客户端发一个事件，客户端可能丢弃，新版提醒仍会记成已提示。`ctx.mode` 区分不了这种情况：pi-web-ui 也以 `mode: "rpc"` 绑定扩展，它的主界面会弹出提示，必须按已显示记录。插件只能识别 pi-web-ui 的 headless 界面（见[执行时机](#执行时机)），其他客户端丢掉的提醒 7 天后再发，用户也可以在管理页看到“有新版”。
 - 判断两个会话是否同属一个 pi-web-ui 客户端，依赖 pi 的私有字段 `ModelRegistry.runtime`。读不到时，插件实例自己的会话不能显示的提示会退回到进程里最近一个能显示的会话，可能投给另一个客户端，甚至是浏览器已经断开的客户端：用户看不到，却记成已提示，要靠 7 天后再提示兜底。pi-web-ui 的浏览器断开后，它的主会话不一定结束，这时它在插件看来仍能显示，同一客户端的提示也可能投给它。
 - 识别 pi-web-ui 的后台会话依赖它的内部字段 `WebUIContext.headless`。pi-web-ui 改名或去掉这个字段后，后台会话会被当成能显示提示，提醒可能被静默消耗，7 天后再发。
@@ -382,7 +393,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - 本地的 models.dev 数据旧了、下载又一直失败时不推迟，新出现的模型可能还没有分类，按对话模型处理，可能被选为新版。
 - pi 联网刷新不等 models.dev，后台更新还在进行时，迁移按本地已有的旧数据判断模型类型。
 - 管理页刷新开始时已经把新快照换进内存，而 pi 里还是旧注册，要等刷新结束（包括等 models.dev，最多 60 秒）才全量注册。这期间如果 `/model` 触发了联网刷新，`refreshModels` 会在旧注册下发布按新配置算出的模型；刷新结束的全量注册后恢复一致。
-- 原有问题，不是本功能引入的：当前会话正在用的模型被移出注册（停用，或被“每系最新”替换）后，pi 1.3 重新注册时会保留会话里的旧模型对象（含旧地址），而密钥按服务名取最新的注册。如果服务的地址和密钥同时被改过（通常是另一个 pi 改的），之后任何一次全量注册（管理页的任意修改操作、管理页刷新）后，这个会话的下一条请求可能把新密钥发到旧地址。main 上所有经过 `beginChange()` + `registerAll()` 的管理操作都是这样。规避办法：改了服务地址或密钥后，各个 pi 用 `/reload`，或在 `/model` 里重新选模型。
+- 原有问题，不是本功能引入的：当前会话正在用的模型被移出注册（停用，或被“每系最新”替换）后，pi 1.3 重新注册时会保留会话里的旧模型对象（含旧地址），而密钥按服务名取最新的注册。如果服务的地址和密钥同时被改过（通常是另一个 pi 改的），之后任何一次全量注册（管理页的任意修改操作、管理页刷新）后，这个会话的下一条请求可能把新密钥发到旧地址。所有重新读取文件并全量注册的管理操作都是这样。规避办法：改了服务地址或密钥后，各个 pi 用 `/reload`，或在 `/model` 里重新选模型。
 
 ### 注册出错
 
@@ -409,13 +420,13 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 
 ## 管理页
 
-`startWebUI()` 在 `127.0.0.1` 的随机端口启动 HTTP 服务。`/endpoints` 保存的是启动用的 Promise，连按两次也只启动一个服务器。打开的网址是 `http://127.0.0.1:<端口>/?token=<token>`；有服务的 `updates` 不为空时，`pageUrl()` 在后面加上 `&service=<服务名>`，取第一个这样的服务。`session_shutdown`（退出、`/reload`、`/new`、`/resume`、`/fork`）时关闭。防护措施：
+`startWebUI()` 用 `listenOnRandomPort()` 在 `127.0.0.1` 的随机端口启动 HTTP 服务，分到浏览器禁止访问的端口时换一个。`/endpoints` 保存的是启动用的 Promise，连按两次也只启动一个服务器。打开的网址是 `http://127.0.0.1:<端口>/?token=<token>`；有服务的 `updates` 不为空时，`pageUrl()` 在后面加上 `&service=<服务名>`，取第一个这样的服务。`session_shutdown`（退出、`/reload`、`/new`、`/resume`、`/fork`）时关闭。防护措施：
 
 - 每次启动生成 24 字节的随机 token。页面地址带 `?token=`，页面把 token 写进 `<meta>`，之后的接口请求放在 `x-endpoints-token` 请求头里。先比较字节长度，再用 `timingSafeEqual` 比较内容。
 - `Host` 请求头必须是 `127.0.0.1:<端口>`，防止 DNS 重绑定。
 - 修改操作只接受 `POST` 和 `application/json`。跨站页面发这种请求必须先通过 CORS 预检，而服务不响应预检。
 - 页面带 `Content-Security-Policy`（`pagePolicy()`）：脚本和样式只能来自本机服务（`'self'`），内联脚本只放行 import map，按它内容的 SHA-256 放行，哈希在每次请求时按 `page.html` 计算；不允许 `'unsafe-inline'`。页面因此不能写内联的 `<style>` 和 `style` 属性，样式都写在 `style.css` 的类里。
-- `/app/<文件名>`（`src/web/app/` 这一层里文件名符合 `APP_FILE` 的 `.js`、`.css`）和 `/vendor/<文件名>`（`VENDOR` 里列出的第三方模块）不含密钥，不要求 token，但同样检查 `Host`。其他路径一律返回 404。
+- `/app/<文件名>`（`src/web/app/`）和 `/vendor/<文件名>`（`src/web/vendor/` 的第三方模块）只提供目录这一层里文件名符合 `STATIC_FILE` 的 `.js`、`.css`，不含密钥，不要求 token，但同样检查 `Host`。其他路径一律返回 404。
 - 接口不返回密钥，只返回密钥来源（`file` 或 `env`）。
 
 接口：
@@ -426,7 +437,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - `POST /api/<操作>` 执行 `saveService`、`removeService`、`setKey`、`setServiceDisabled`、`setLatestPerFamily`、`applyLatestOnce`、`setEnabled`、`setImageModel`、`setOverride`、`setDefaultModel`、`clearDefaultModel`，成功时返回最新状态，失败时返回 400 和 `{ error }`。状态里每个服务带 `images`（已添加的图像模型 ID，没有时为空数组）、`latestPerFamily` 布尔值，以及 `updates: Array<{ from, to }>`：开关关着时，现在打开开关会做的替换，只用于提示，由 `updates()` 计算，为空的情况见[新版提醒](#新版提醒)。
 - `setLatestPerFamily` 的请求体是 `{ name, latestPerFamily }`。打开时先按缓存的目录执行一次[每系最新](#每系最新)，再返回状态。
 - `applyLatestOnce` 的请求体是 `{ name }`，按“每系最新”的规则把这个服务已启用的旧版换成新版一次，不改开关，和打开开关一样替换 pi 设置并在 pi 里提示（见[执行时机](#执行时机)），返回状态和 `replaced: Array<{ from, to }>`（没有可换的时为空数组）。
-- `setImageModel` 的请求体是 `{ name, id, enabled }`：`enabled` 为 `true` 时添加图像模型，否则删除。`id` 去掉首尾空格，添加空 ID、`enabled` 不是布尔值、配置里的 `images` 已经写坏时返回 400，重复添加不报错、不改顺序。和其他修改操作一样经过 `beginChange()`、保存和 `registerAll()`。
+- `setImageModel` 的请求体是 `{ name, id, enabled }`：`enabled` 为 `true` 时添加图像模型，否则删除。`id` 去掉首尾空格，添加空 ID、`enabled` 不是布尔值、配置里的 `images` 已经写坏时返回 400，重复添加不报错、不改顺序。和其他修改操作一样经过 `change()`。
 - `clearDefaultModel` 的请求体是 `{ name, id }`，即页面显示的默认模型；和当前的不一致时不清除，返回 200、最新状态和 `defaultChanged: true`。
 - 每个服务的 `status` 里可能有 `syncError`：配置已保存，但向运行中的 pi 注册或注销时出错，页面在服务顶部显示原因并提示 `/reload`。
 - `setEnabled` 启用 models.dev 标为非 `chat` 类型的模型时返回 400，错误信息说明模型类型，如"jev-latest 是分类模型，pi 不能拿它对话"；停用不受限制。`setDefaultModel` 对这类模型同样返回 400。
@@ -466,6 +477,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - 开关（模型启用、服务停用、“每个系列只保留最新版”）调用 `act()` 时带上 `pending`：请求期间开关按要切换到的值显示（`store.pendingValue()`），结束后按服务端状态显示，失败时也就拨回原样。每次提交带自己的编号，结束时只删掉编号相同的记录，所以同一开关连续“开 → 关”时，先结束的请求不会让开关跳回“开”。
 - `store.refresh()` 刷新目录。服务端刷新时按磁盘上的配置执行“每系最新”，越过还没提交的修改（例如刚关掉、请求还在队列里的开关）会按旧配置替换模型和 pi 默认模型，之后的修改也恢复不了。所以刷新先等调用前已经排进队列的修改操作完成再发出；其中涉及这个服务的修改（按请求体里的 `name`、`previousName`、`service.name` 判断）只要有一个失败，就取消这次刷新，不发请求，顶部显示那个修改的错误（沿用原来的编号；期间别的修改成功清掉了它时恢复，顶部已有更新的错误时保留更新的）。其他服务的修改失败不影响。前端的等待和取消挡不住所有交错，例如按住“刷新目录”期间修改失败，松开后的点击先于发布，这时找不到失败的修改；所以刷新请求按 `refreshLatest()` 带上 `latestPerFamily`，由服务端兜底，原则是拿不准用户意图时就不替换：漏换没有害处，下次刷新或 pi 联网刷新会补上；误换会改掉用户的 pi 默认模型。
   - 手动刷新始终带这个字段。以下各项都为开时才为 `true`：发布的快照和最新的快照里服务的值和待提交值、模型页工具栏复选框的实际勾选状态（`LatestToggle` 用 `store.watchLatestToggle()` 登记；模型页没挂载时不算这一项），以及本次打开页面期间这个服务最后一次 `setLatestPerFamily` 没有失败（失败后有一次成功的写入才算恢复）。按住指针时用键盘切换开关，复选框立刻变了，待提交值只进了最新的快照；写入失败后两份快照里又都是开着的，所以这些来源都要算上。
+  - 开关的操作和失败记录以服务名为键。删除、新建服务成功后清掉这个名字的记录，改名成功后搬到新名下，见 `settleRecords()`。
   - 自动刷新（打开页面、在左栏重新启用服务后）在本次打开页面期间没动过这个服务的开关时不带这个字段，服务端按刚重新读取的磁盘配置执行：页面拿到的状态可能落后于磁盘，例如另一个 pi 刚打开了开关，带上 `false` 会漏掉这次替换。动过开关时按手动刷新的规则取值。
 - 刷新成功只清掉发起刷新时页面上显示的那条顶部错误，之后出现的错误留着。刷新最长要等一分钟（等 models.dev），本身不进队列，之后的修改操作不用等它。`refreshing` 记下正在刷新的服务，这些服务的“刷新目录”按钮显示“刷新中…”且不能点。打开页面后，以及在左栏重新启用服务后，在后台刷新（`background`），失败原因只显示在服务状态里，不弹顶部提示。
 - 后台刷新和修改操作并发时，响应可能先发后到。`accept()` 按 `X-Endpoints-Seq` 丢掉编号不大于已采用编号的状态，所以刷新期间完成的修改不会被刷新带回的旧状态覆盖，而刷新最后生成的状态照常采用。按请求的发送顺序编号做不到这一点：刷新先发，但它的状态最后生成。
@@ -513,7 +525,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 ## 依赖和导入
 
 - `@earendil-works/pi-ai`、`@earendil-works/pi-coding-agent` 由 pi 提供，`@earendil-works/pi-roam` 由 Roam 提供，都放在 `peerDependencies`，并在 `peerDependenciesMeta` 里标为可选：npm 默认会安装必需的 peer，不标的话，在 pi 里安装会带上整个 Roam，反过来也一样。`devDependencies` 里的同名包只用于类型检查和测试。
-- 管理页用的 `preact` 和 `htm` 放在 `dependencies`，pi 安装 npm 或 git 插件时会一起安装。插件代码不导入它们，只由 `server.ts` 的 `VENDOR` 用 `createRequire()` 找到文件，原样提供给浏览器：`preact` 和 `preact/hooks` 按包的导出解析到 ESM 文件；`htm` 的 `require` 条件指向 UMD 文件，浏览器不能当模块导入，所以取同目录下的 `htm.module.js`。preact 11 只发布 ESM。`preact/hooks` 的文件里写的是裸模块名 `preact`，由页面的 import map 解析。升级这两个包后，确认这些文件路径仍然存在。
+- 管理页用的 `preact` 和 `htm` 随插件发布在 `src/web/vendor/`，插件没有运行时依赖。不能放在 `dependencies` 里再用 `createRequire()` 查找：独立可执行版 pi 1.5 及更早版本的扩展里，它找不到插件自己的依赖，管理页会白屏。这些文件从 npm 包原样复制：`preact.js` 来自 `preact/dist/preact.mjs`，`hooks.js` 来自 `preact/hooks/dist/hooks.mjs`，`htm.js` 来自 `htm/dist/htm.module.js`，`LICENSE-*` 是两个包的 `LICENSE`。`hooks.js` 里写的是裸模块名 `preact`，由页面的 import map 解析。`devDependencies` 里的同名包固定了版本，供类型检查和前端测试使用；升级时重新复制这些文件，`test/package.test.ts` 检查两边一致。
 - `happy-dom` 只用于前端的 DOM 测试。
 - pi 加载插件时把这些包名映射到宿主自己的副本。映射只覆盖包根和 `@earendil-works/pi-ai` 的 `compat`、`providers/all`、`oauth` 子路径，导入其他子路径会绕过映射。
 - 插件里的 `fetch` 在 pi 里会走 pi 配置的 HTTP 代理（pi 启动时替换全局 `fetch`）。单独用 Node 运行代码时，需要自己设置代理。
@@ -583,7 +595,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 | `worker.ts`、`service-provider.ts` | 会话进程的入口和请求代码：按协议调用 pi-ai，追加 beta，去掉回答里的密钥。 |
 | `web.tsx`、`service-make.tsx`、`service-settings.tsx`、`model-list.tsx` | 页面入口、新建表单、状态行和设置页、模型列表。 |
 
-手动安装时文件夹里没有 `node_modules`。Roam 打包插件时，只有被导入的 npm 包才需要存在，所以 `package.json` 里给管理页用的 `preact` 和 `htm` 不影响加载。`src/roam/` 及它引用的文件运行时只能导入 `@earendil-works/pi-roam/v1*`、React、Elanor 和 Node 自带模块，`@earendil-works/pi-ai` 只能用 `import type`。`test/package.test.ts` 检查这一点。
+手动安装时文件夹里没有 `node_modules`。Roam 打包插件时，只有被导入的 npm 包才需要存在，管理页用的第三方模块不经过导入，不影响加载。`src/roam/` 及它引用的文件运行时只能导入 `@earendil-works/pi-roam/v1*`、React、Elanor 和 Node 自带模块，`@earendil-works/pi-ai` 只能用 `import type`。`test/package.test.ts` 检查这一点。
 
 ### 共用代码
 
@@ -689,20 +701,22 @@ node --import ./test/roam/junctions.mjs node_modules/@earendil-works/pi-roam/dis
 
 PR 和推送到 main 时，`.github/workflows/check.yml` 在 Linux 和 macOS 上运行类型检查、单元测试和 Roam 插件的测试。
 
-`npm test` 运行 `test/` 下 pi 部分的单元测试，`vitest.config.ts` 排除了 `test/roam/`，Roam 插件的测试见[类型检查和测试](#类型检查和测试)：
+`npm test` 运行 `test/` 下 pi 部分的单元测试，`vitest.config.ts` 排除了 `test/roam/` 和 `.worktrees/` 下其他工作树的测试，Roam 插件的测试见[类型检查和测试](#类型检查和测试)：
 
 - `catalog.test.ts`：目录解析、合并和请求顺序，用 `vi.stubGlobal("fetch")` 模拟服务端。
 - `modelsdev.test.ts`：models.dev 的字段映射、裁剪、服务商名单和匹配顺序；下载时机，包括 24 小时检查间隔、失败后 30 分钟、304、超时、同时只发一个请求、重新读取别的 pi 写入的文件和损坏的文件。用 `vi.stubGlobal("fetch")` 模拟 models.dev，用 `Date.now` 的替身控制时间。
 - `resolve.test.ts`：参数分层（含 models.dev 层）、思考档位、协议选择、compat 的逐字段合并和 `null`、价格和 Anthropic beta 规则，用 `setBuiltinCatalogForTest()` 换掉 pi 自带目录，用 `setModelsDevForTest()` 换掉 models.dev 数据。整份写在配置里的手动 compat 合并后结果不变，也有测试覆盖。
 - `images.test.ts`：`generateImages()` 的请求体（文字拼接、参考图、`size` 和 `resolution`、`aspectRatio` 的换算）、请求头（密钥、覆盖和 `null`）、`onPayload` 和 `onResponse`、返回转换（b64、url、text、usage）、HTTP 错误、没有图片、网络错误和中止，用假的 `options.fetch` 捕获请求。
-- `endpoints.test.ts`：注册条件、停用服务、图像模型（只有图像模型的服务也注册、模型配置和请求头转义、`refreshModels` 带上图像模型、编辑和改名时保留、`images` 的校验）、密钥和请求头的转义、环境变量、缓存、改名和删除、输入校验（含 compat 字段值为 `null`）、models.dev 的启动读取、是否需要下载、`refreshModels` 后台下载后重新注册且不循环、非对话模型不注册也不能启用、刷新期间的并发修改、多个 pi 进程、损坏的配置文件、目录缓存被截断时服务名为 `constructor` 的状态、模型 id 为 `constructor` 时不把继承的属性当成手动设置；以及经过服务商 `streamSimple`、由模拟 `fetch` 捕获的请求中，Anthropic 会话亲和头遵守默认值、手动开关和会话 ID 条件，`anthropic-beta` 同时含有 pi 生成的 beta 和插件追加的 beta。
+- `endpoints.test.ts`：注册条件、停用服务、图像模型（只有图像模型的服务也注册、模型配置和请求头转义、`refreshModels` 带上图像模型、编辑和改名时保留、`images` 的校验）、密钥和请求头的转义、环境变量、缓存、改名和删除（含中途写入失败、清理失败后新建同名服务）、配置错误修好后不再显示、输入校验（含 compat 字段值为 `null`）、models.dev 的启动读取、是否需要下载、`refreshModels` 后台下载后重新注册且不循环、非对话模型不注册也不能启用、刷新期间的并发修改、多个 pi 进程、损坏的配置文件、目录缓存被截断时服务名为 `constructor` 的状态、模型 id 为 `constructor` 时不把继承的属性当成手动设置；以及经过服务商 `streamSimple`、由模拟 `fetch` 捕获的请求中，Anthropic 会话亲和头遵守默认值、手动开关和会话 ID 条件，`anthropic-beta` 同时含有 pi 生成的 beta 和插件追加的 beta。
 - `family.test.ts`：系列和版本的识别（前缀、`v` 开头、4 位及以上的日期段、拆开写的日期归一、无系列的名字、大小写、版本段的位置）、版本比较（含很长的数字），`mayReplace()` 的保守判断（含同系有更新的已启用成员、已启用成员离开目录而同版本的 id 接替、目录只剩旧版时不算），以及 `pickLatest()` 的规则：目录里没有的旧 id、系列在目录里没有成员、不降级、没有变化、别名消失时由同版本的 id 接替、目录里还在的同版本 id 都保留、带日期和不带日期的候选共存时选哪个（包括旧 id 从目录消失的情况）、拆开写的日期不会让新版被当成旧版。
-- `latest.test.ts`：“每系最新”的开关和执行时机。用一个模仿 pi 1.3 模型运行时的替身（重新注册会取消进行中的刷新，并让所有服务商做一次离线刷新）检查 `refreshModels` 里的迁移只改磁盘（配置和 pi 设置已改、内存和返回给 pi 的列表不变、不注册、发了提示）、同一批里快的服务迁移不影响慢的服务、两个服务同时迁移时 `enabledModels` 里两个旧项都换掉；还包括打开开关和管理页刷新只全量注册一次、管理页并行刷新时共享的 models.dev 下载不另外触发全量注册、管理页刷新（目录失败时也一样）后其他服务的地址、密钥和请求头按新配置注册、打开开关时保存失败内存不变、开关中途失败时后台 models.dev 更新照常注册、注册出错时记下原因并照常返回、注销出错时保留记录并在下次重试、刷新失败不执行、没有变化时不写文件、pi 联网刷新不替换内存状态、联网刷新写盘后管理页刷新读到新启用列表并只注册一次、管理页刷新时文件读不了就拒绝、隐藏和非对话模型不算新版、从没拿到过 models.dev 数据时推迟（包括只因开关才需要 models.dev 的服务）、缓存没有来源地址或来源地址不符时跳过、配置或密钥文件损坏时内存状态不变；以及 pi 默认模型和 `enabledModels` 的替换、`settings.json` 损坏时跳过。新版提醒部分覆盖：只在开关关着且有新版时用 `warning` 提示、显示名和多个替换拼成一条、同一替换 7 天内只提示一次（包括另一个实例读同一份记录）、7 天后再提示、过期的记录在下一次刷新时清掉（包括别的服务的）且那次没有界面时不记新的、清理过期记录时不删另一个 pi 刚写入的记录、没有时间的旧记录按到期处理、目录暂时漏掉新版时记录不删、出了更新的版本再提示且旧记录留到过期、停用旧版、只换一次、打开开关并换了模型和删除服务时清掉对应的记录、改名时把记录搬到新名下、改名时配置保存失败记录不搬、删除时配置已保存而清密钥失败记录也已清掉、没有界面时不记录、记录文件损坏按空处理、目录刷新失败时不提示、models.dev 没有数据时推迟；目录里有候选新版才需要 models.dev（服务端隐藏的模型、停用的服务、来源地址不符都不算；models.dev 已有的非对话分类和“整个系列不动”不影响判断）；磁盘上的密钥被删时不提醒；服务名为 `constructor` 时照常提示和记录，状态里也不会把继承的属性当成目录；`updates()` 的各种空情况；`applyLatestOnce()` 返回换掉的模型、不改开关、替换 pi 设置并提示，没有可换的时不写文件、不注册。
+- `latest.test.ts`：“每系最新”的开关和执行时机。用一个模仿 pi 1.3 模型运行时的替身（重新注册会取消进行中的刷新，并让所有服务商做一次离线刷新）检查 `refreshModels` 里的迁移只改磁盘（配置和 pi 设置已改、内存和返回给 pi 的列表不变、不注册、发了提示）、同一批里快的服务迁移不影响慢的服务、两个服务同时迁移时 `enabledModels` 里两个旧项都换掉；还包括打开开关和管理页刷新只全量注册一次、管理页并行刷新时共享的 models.dev 下载不另外触发全量注册、管理页刷新（目录失败时也一样）后其他服务的地址、密钥和请求头按新配置注册、打开开关时保存失败内存不变、开关中途失败时后台 models.dev 更新照常注册、新版缺参数时沿用旧版的手动设置、注册出错时记下原因并照常返回、注销出错时保留记录并在下次重试、刷新失败不执行、没有变化时不写文件、pi 联网刷新不替换内存状态、联网刷新写盘后管理页刷新读到新启用列表并只注册一次、管理页刷新时文件读不了就拒绝、隐藏和非对话模型不算新版、从没拿到过 models.dev 数据时推迟（包括只因开关才需要 models.dev 的服务）、缓存没有来源地址或来源地址不符时跳过、配置或密钥文件损坏时内存状态不变；以及 pi 默认模型和 `enabledModels` 的替换、`settings.json` 损坏时跳过。新版提醒部分覆盖：只在开关关着且有新版时用 `warning` 提示、显示名和多个替换拼成一条、同一替换 7 天内只提示一次（包括另一个实例读同一份记录）、7 天后再提示、过期的记录在下一次刷新时清掉（包括别的服务的）且那次没有界面时不记新的、清理过期记录时不删另一个 pi 刚写入的记录、没有时间的旧记录按到期处理、目录暂时漏掉新版时记录不删、出了更新的版本再提示且旧记录留到过期、停用旧版、只换一次、打开开关并换了模型和删除服务时清掉对应的记录、改名时把记录搬到新名下、改名时配置保存失败记录不搬、删除时配置已保存而清密钥失败记录也已清掉、没有界面时不记录、记录文件损坏按空处理、目录刷新失败时不提示、models.dev 没有数据时推迟；目录里有候选新版才需要 models.dev（服务端隐藏的模型、停用的服务、来源地址不符都不算；models.dev 已有的非对话分类和“整个系列不动”不影响判断）；磁盘上的密钥被删时不提醒；服务名为 `constructor` 时照常提示和记录，状态里也不会把继承的属性当成目录；`updates()` 的各种空情况；`applyLatestOnce()` 返回换掉的模型、不改开关、替换 pi 设置并提示，没有可换的时不写文件、不注册。
 - `web.test.ts`：管理页的 token、Host 和 JSON 检查，CSP 只放行 import map 的哈希，页面脚本、样式和第三方模块的提供方式（不要 token、检查 Host、htm 是 ES 模块、其他路径 404），响应编号递增，各项操作（含“每系最新”的开关和刷新后的替换、状态里的 `updates`、`applyLatestOnce`、新建服务时保存 `latestPerFamily` 而编辑时忽略、`refresh` 带 `latestPerFamily: false` 时即使磁盘上开关开着也不替换，不传或为 `true` 时照旧替换，不是布尔值时返回 400；`setImageModel` 的添加、删除和空 ID），刷新时等待 models.dev 及其失败不算刷新失败，测试消息的思考档位校验和发送，写入 pi 默认模型时保留其他设置、取消默认时核对页面带的默认模型、拒绝写入损坏的 `settings.json`，以及版本比较和更新检查的缓存与失败处理。
-- `web-ui.test.ts`：管理页前端的 DOM 测试，在 happy-dom 里用 `startApp()` 启动页面，假的 `fetch` 按接口约定返回状态和 `X-Endpoints-Seq`。覆盖左栏的分组、默认选中的服务、`service` 网址参数和“有新版”角标；后台刷新时表单、密钥框和焦点保留，详情面板的生效参数跟着刷新；修改操作排队，先发后到的旧状态被丢弃、长时间刷新带回的新状态被采用，测试消息的结果只显示在发出时的模型上；冻结的显示；新版横幅的两个按钮、横幅的提交状态按服务区分、工具栏开关的位置和失败时拨回；刷新等此前排队的修改操作、同一服务的修改失败时取消刷新（取消时恢复被别的修改清掉的原错误，顶部已有更新的错误时保留更新的）、刷新请求里的 `latestPerFamily`（自动刷新没动过开关时不带；手动刷新在各来源之一为关时按关，包括写入失败后还没成功写入、复选框实际没勾选、按着指针时用键盘关掉开关后写入失败或复选框已卸载，以及按住“刷新目录”期间关闭失败、松开后的点击先于重画）、同一开关连续切换；按着指针时只推迟重画：成功回调和导航读最新状态、初始状态按编号采用、按 `pointerId` 跟踪和各种放行条件（含超时放行后换一个指针点击时松开即放行）、错误编号在响应到达时分配，以及同一次按下期间到达多个响应的组合时序；改名后的密钥草稿；服务表单和密钥草稿的保留范围、保存后按服务端的值重填，冻结范围在切换标签页时保留、离开服务时重置；添加服务时“每个系列只保留最新版”默认勾选并随请求发送；“图像模型”页的标签和数量、列表、添加和删除（添加失败时保留输入、切换标签页时保留、换服务后不带过去）；详情面板的 `aria-disabled` 星标和开关、Esc（含 `keyCode` 229）和未保存修改的确认、数字解析、提示区只显示最新内容、测试档位按最新 `levels` 校验、取消默认模型时的核对；以及 `parseCount()`、`versionOf()`、`prefixOf()`。界面上需要保留的其他行为列在 `test/web-ui-checklist.md`。
+- `web-ui.test.ts`：管理页前端的 DOM 测试，在 happy-dom 里用 `startApp()` 启动页面，假的 `fetch` 按接口约定返回状态和 `X-Endpoints-Seq`。覆盖左栏的分组、模型数量、默认选中的服务、`service` 网址参数和“有新版”角标；后台刷新时表单、密钥框和焦点保留，详情面板的生效参数跟着刷新；修改操作排队，先发后到的旧状态被丢弃、长时间刷新带回的新状态被采用，测试消息的结果只显示在发出时的模型上；冻结的显示；新版横幅的两个按钮、横幅的提交状态按服务区分、工具栏开关的位置和失败时拨回；刷新等此前排队的修改操作、同一服务的修改失败时取消刷新（取消时恢复被别的修改清掉的原错误，顶部已有更新的错误时保留更新的）、刷新请求里的 `latestPerFamily`（自动刷新没动过开关时不带；手动刷新在各来源之一为关时按关，包括写入失败后还没成功写入、复选框实际没勾选、按着指针时用键盘关掉开关后写入失败或复选框已卸载，以及按住“刷新目录”期间关闭失败、松开后的点击先于重画）、同一开关连续切换；按着指针时只推迟重画：成功回调和导航读最新状态、初始状态按编号采用、按 `pointerId` 跟踪和各种放行条件（含超时放行后换一个指针点击时松开即放行）、错误编号在响应到达时分配，以及同一次按下期间到达多个响应的组合时序；改名后的密钥草稿；服务表单和密钥草稿的保留范围、保存后按服务端的值重填，冻结范围在切换标签页时保留、离开服务时重置；添加服务时“每个系列只保留最新版”默认勾选并随请求发送；“图像模型”页的标签和数量、列表、添加和删除（添加失败时保留输入、切换标签页时保留、换服务后不带过去）；详情面板的 `aria-disabled` 星标和开关、Esc（含 `keyCode` 229）和未保存修改的确认、数字解析、提示区只显示最新内容、测试档位按最新 `levels` 校验、取消默认模型时的核对；以及 `parseCount()`、`versionOf()`、`prefixOf()`。界面上需要保留的其他行为列在 `test/web-ui-checklist.md`。
 - `index.test.ts`：插件入口的 `notify` 在没有界面时返回假、提示不记录，有界面时用 `warning` 提示并记录；pi-web-ui 的 headless 界面不提示也不记录；同一客户端里后加载的后台会话接管刷新时，提示显示在同一客户端的界面上（后台会话结束后也是），界面结束后不提示也不记录；两个独立客户端时后台会话不把提示投给别的客户端，插件实例自己能显示时用自己的会话；读不到 ModelRuntime 时退回到最近一个能显示的会话，没收到过 `session_start` 的实例不提示；注册时和本实例自己的会话显示了提示时都清扫整组失效的上下文；访问时抛错的失效上下文按没有界面处理；会话结束后不再用旧的界面；`/endpoints` 网址在有待处理的新版时带上第一个这样的服务名；打开浏览器的命令把带 `&` 的网址整个作为一个参数，Windows 上不经过 cmd。
 - `persistent.test.ts`：Astra 模型 ID 与支持条件正反向校验（路径前缀、版本 >= 6.3、旧版与非 Astra、协议、启用状态、目录来源 `baseUrl`、覆盖与运行期调用地址、目录 `persistent` 原值、手动禁用）；宿主未支持与支持原生 `persistent` 时的模型注册与 `refreshModels()`，确认原生映射使用安全常规回退值且不改 `PI_LEVELS`、普通 `max` 和管理页视图；单轮 24 小时时间预算、工具循环不重置、12 小时刷新边界、长休眠与时钟回拨；`applyPersistentPayload()` 稳定前缀保留、带 `configuration_update` 时保留顶层与历史更新、仅替换末尾当前项与模型/协议防误改；`/persistent` 命令（`on`、`off`、`status`、无参数、`help`、非法参数、补全）与原生档位协同（恢复原档或最高合法档位、手动切离即停）；切另一 Astra 模型、切会话、`session_start`（含 `reload`/`resume`/`fork`）、`session_shutdown`、停用模型清理、多会话隔离与默认关闭时零重解析。
-- `package.test.ts`：`plugin.json` 和 `package.json` 的版本一致、两边的入口、可选的 peer，以及 Roam 部分不在运行时导入 npm 包和 pi 的配置代码。
+- `config-lock.test.ts`：启动四个 Node 进程同时修改配置，确认没有丢失修改；过期的锁、时钟回拨、等不到锁时报错且不修改文件、嵌套和出错时释放。
+- `listen.test.ts`：分到浏览器禁止访问的端口时换一个。
+- `package.test.ts`：`plugin.json` 和 `package.json` 的版本一致、两边的入口、可选的 peer、`src/web/vendor/` 和 npm 包一致，以及 Roam 部分不在运行时导入 npm 包和 pi 的配置代码。
 
 `test/helpers.ts` 提供临时的 pi 配置目录和只记录注册调用的假 `ExtensionAPI`。models.dev 的数据和下载状态（失败时间、错误原因）是模块级的，同一个测试文件里的用例共用，所以会用到它的测试文件在 `beforeEach` 里调用 `setModelsDevForTest(undefined)` 清空。
 

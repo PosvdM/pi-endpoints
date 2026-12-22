@@ -14,5 +14,5 @@
 		"types": ["node"]
 	},
 	"include": ["src", "test"],
-	"exclude": ["src/roam", "test/roam"]
+	"exclude": ["src/roam", "test/roam", "src/web/vendor"]
 }

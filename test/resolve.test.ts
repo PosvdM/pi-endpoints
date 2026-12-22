@@ -96,6 +96,7 @@ describe("candidateIds 和 findBuiltin", () => {
 		expect(candidateIds("gemini-3.8-flash-high")).toEqual(["gemini-3.8-flash-high", "gemini-3.8-flash"]);
 		expect(candidateIds("claude-sonnet-4-5-20250929")).toEqual(["claude-sonnet-4-5-20250929", "claude-sonnet-4-5"]);
 		expect(candidateIds("claude-fable-5-1-reversed")).toEqual(["claude-fable-5-1-reversed", "claude-fable-5-1"]);
+		expect(candidateIds("opencode-zen-free/mimo-v2.6-flash-free")).toEqual(["opencode-zen-free/mimo-v2.6-flash-free", "mimo-v2.6-flash-free", "mimo-v2.6-flash"]);
 	});
 
 	it("先找原厂，再找直营服务商，不用转卖的服务商", () => {
@@ -387,7 +388,8 @@ describe("models.dev 层", () => {
 	beforeAll(() =>
 		setModelsDevForTest({
 			anthropic: { "claude-opus-5-5": dev({ cost: { text: { input: { price: 99 }, output: { price: 99 } } } }), "claude-haiku-5-5": dev() },
-			deepseek: { "deepseek-v9": dev() },
+			deepseek: { "deepseek-v9": dev(), "exact-9-free": dev({ cost: { text: { input: { price: 1 }, output: { price: 2 } } } }) },
+			xiaomi: { "mimo-v9-flash": dev(), "mimo-v9-draw": dev({ type: "image" }) },
 			google: { "gemini-9": dev() },
 			moonshotai: {
 				"kimi-auto": dev({ capabilities: { reasoning: { supported: true } } }),
@@ -414,6 +416,22 @@ describe("models.dev 层", () => {
 		expect(supportedLevels(model.reasoning.value, model.thinkingLevelMap.value)).toEqual(["low", "high", "xhigh"]);
 		// compat 不从 models.dev 取。
 		expect(model.compat).toEqual({ value: { sendSessionAffinityHeaders: true }, source: "default" });
+	});
+
+	it("带 -free 后缀的模型用去掉后缀的条目补参数和类型，价格仍为 0", () => {
+		const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const flash = resolveModel(service(), { id: "opencode-zen-free/mimo-v9-flash-free" }, catalog([]));
+		expect(flash).toMatchObject({ modelsDev: "xiaomi/mimo-v9-flash", modelType: "chat", cost: { value: free, source: "default" } });
+		expect(flash.contextWindow.source).toBe("modelsdev");
+		expect(isChatModel(resolveModel(service(), { id: "x/mimo-v9-draw-free" }, catalog([])))).toBe(false);
+		// pi 自带目录里收费版的价格同样不抄；手动价格和免费条目自己的价格照用。
+		const opus = resolveModel(service(), { id: "claude-opus-5-5-free" }, catalog([]));
+		expect(opus).toMatchObject({ builtin: "anthropic/claude-opus-5-5", cost: { value: free, source: "default" } });
+		expect(resolveModel(service({ overrides: { "claude-opus-5-5-free": { cost: cost(1) } } }), { id: "claude-opus-5-5-free" }, catalog([])).cost.value).toEqual(cost(1));
+		// -free 后面还有别的后缀时也一样。
+		expect(resolveModel(service(), { id: "claude-opus-5-5-free-high" }, catalog([]))).toMatchObject({ builtin: "anthropic/claude-opus-5-5", cost: { value: free } });
+		expect(resolveModel(service(), { id: "x/exact-9-free-high" }, catalog([])).cost.value.input).toBe(1);
+		expect(resolveModel(service(), { id: "x/exact-9-free" }, catalog([])).cost.value.input).toBe(1);
 	});
 
 	it("手动、服务端目录和 pi 自带目录都优先于 models.dev", () => {

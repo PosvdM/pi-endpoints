@@ -184,6 +184,17 @@ describe("加载和左栏", () => {
 		expect(badges).toEqual([true, false]);
 	});
 
+	it("副标题分别统计已启用的对话模型和图像模型", async () => {
+		await open(fakeServer(state([
+			service("chat", [model("m", { enabled: true })]),
+			service("both", [model("m", { enabled: true })], { images: ["x", "y"] }),
+			service("image", [model("m")], { images: ["x"] }),
+			service("none", []),
+			service("off", [], { images: ["x"], status: { disabled: true } }),
+		])));
+		expect($$(".svc .sub").map((element) => element.textContent)).toEqual(["1 个已启用", "1 个已启用 · 2 个图像模型", "1 个图像模型", "0 个已启用", "已停用"]);
+	});
+
 	it("停用服务后它留在原处，失败时开关拨回原样", async () => {
 		const server = fakeServer(state([service("a", []), service("b", [])]));
 		await open(server);
@@ -996,6 +1007,37 @@ describe("刷新前的修改失败", () => {
 		toggle($(".latest-toggle input"));
 		await settle();
 		expect(await refreshBody()).toEqual({ name: "a", latestPerFamily: true });
+	});
+
+	it("删除、新建或改名后，同名的新服务不沿用旧服务的开关记录，改名的服务带走自己的记录", async () => {
+		const on = (name: string) => service(name, [], { latestPerFamily: true });
+		const server = fakeServer(state([on("a")]));
+		const store = await open(server);
+		const refreshBody = async (name: string, background: boolean) => {
+			await store.refresh(name, { background });
+			return server.posts().at(-1)?.body;
+		};
+		const fail = async (name: string) => {
+			server.handlers.setLatestPerFamily = () => ({ status: 500, error: "写入失败" });
+			await store.act("setLatestPerFamily", { name, latestPerFamily: true });
+		};
+		await fail("a");
+		expect(await refreshBody("a", false)).toEqual({ name: "a", latestPerFamily: false });
+
+		server.current = state([on("b")]);
+		await store.act("saveService", { previousName: "a", service: { name: "b" } });
+		expect(await refreshBody("b", false)).toEqual({ name: "b", latestPerFamily: false });
+
+		server.current = state([on("a"), on("b")]);
+		await store.act("saveService", { service: { name: "a" } });
+		expect(await refreshBody("a", false)).toEqual({ name: "a", latestPerFamily: true });
+		expect(await refreshBody("a", true)).toEqual({ name: "a" });
+
+		server.current = state([on("a")]);
+		await store.act("removeService", { name: "b" });
+		server.current = state([on("a"), on("b")]);
+		await store.act("setServiceDisabled", { name: "a", disabled: false });
+		expect(await refreshBody("b", true)).toEqual({ name: "b" });
 	});
 
 	it("复选框实际没勾选时，即使状态里是开着的，手动刷新也按关", async () => {

@@ -97,7 +97,7 @@ describe("管理页的防护", () => {
 		const htm = await (await realFetch(new URL("/vendor/htm.js", base.origin))).text();
 		expect(htm).toMatch(/export\s*\{|export default/);
 		expect(await rawGet("/app/main.js", `evil.test:${base.port}`)).toBe(403);
-		for (const path of ["/app/../server.ts", "/app/%2e%2e%2fserver.ts", "/app/web.ts", "/app/x/y.js", "/vendor/vitest.js", "/page.html"]) {
+		for (const path of ["/app/../server.ts", "/app/%2e%2e%2fserver.ts", "/app/web.ts", "/app/x/y.js", "/vendor/vitest.js", "/vendor/LICENSE-htm", "/web/server.ts", "/constructor/x.js", "/page.html"]) {
 			expect(await rawGet(path, `127.0.0.1:${base.port}`), path).toBe(404);
 		}
 	});

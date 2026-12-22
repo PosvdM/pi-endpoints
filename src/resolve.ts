@@ -1,7 +1,7 @@
 import type { Api, ModelCost, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { splitBetas } from "./betas.ts";
-import { type BuiltinModel, findBuiltin, findBuiltinIn, type Vendor, vendorOf } from "./builtin.ts";
+import { type BuiltinModel, findBuiltin, findBuiltinIn, isFreeModel, type Vendor, vendorOf } from "./builtin.ts";
 import type { Catalog, CatalogModel } from "./catalog.ts";
 import { findModelsDev, type ModelsDevModel } from "./modelsdev.ts";
 import { baseUrlFor, DEFAULT_API, type ModelOverride, type ServiceConfig } from "./service.ts";
@@ -277,6 +277,9 @@ export function resolveModel(
 	const { compat, sources: compatSources } = resolveCompat(override?.compat, copied, api.value);
 	// 价格一律按官方 API，GPT 也找 openai，不找订阅版。
 	const costFrom = vendor ? findBuiltinIn(vendor, model.id) : undefined;
+	// 免费模型去掉 -free 才匹配上时，那是收费版的条目，不抄它的价格。
+	const costOf = <T>(entry: { id: string; cost?: T } | undefined) =>
+		entry && isFreeModel(model.id) && !isFreeModel(entry.id) ? undefined : entry?.cost;
 	const contextWindow = pick(override?.contextWindow, model.contextWindow, builtin?.contextWindow, dev?.contextWindow, DEFAULTS.contextWindow);
 	const modelType = dev?.type;
 	const { headers, betas } = splitBetas({ ...service.headers, ...override?.headers }, api.value, contextWindow.value, vendor === "anthropic");
@@ -307,7 +310,7 @@ export function resolveModel(
 		thinkingLevelMap: thinking.map,
 		compat,
 		compatSources,
-		cost: pick(override?.cost, undefined, costFrom?.cost, dev?.cost, ZERO_COST),
+		cost: pick(override?.cost, undefined, costOf(costFrom), costOf(dev), ZERO_COST),
 		builtin: builtin ? `${builtin.provider}/${builtin.id}` : undefined,
 		modelsDev: dev ? `${dev.provider}/${dev.id}` : undefined,
 		modelType,
@@ -345,6 +348,11 @@ const FALLBACK_SOURCES = new Set<Source>(["modelsdev", "default"]);
 /** 上下文、最大输出、输入、思考或价格里有取自 models.dev 或默认值的，需要 models.dev 的数据。 */
 export function usesFallback(model: ResolvedModel): boolean {
 	return [model.contextWindow, model.maxTokens, model.input, model.reasoning, model.cost].some((value) => FALLBACK_SOURCES.has(value.source));
+}
+
+/** 上下文或最大输出没有查到，用的是默认值。管理页标为“缺参数”。 */
+export function lacksLimits(model: ResolvedModel): boolean {
+	return model.contextWindow.source === "default" || model.maxTokens.source === "default";
 }
 
 export function toProviderModel(model: ResolvedModel): ChatModelConfig {

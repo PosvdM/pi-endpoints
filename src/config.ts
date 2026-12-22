@@ -35,6 +35,11 @@ export function statePath(): string {
 	return join(getAgentDir(), "endpoints-state.json");
 }
 
+/** 跨进程锁的文件，见 `config-lock.ts`。 */
+export function lockPath(): string {
+	return join(getAgentDir(), "endpoints.lock");
+}
+
 export function loadConfig(): EndpointsConfig {
 	const raw = readJson<Partial<EndpointsConfig>>(configPath(), {});
 	if (raw.services !== undefined && !Array.isArray(raw.services)) throw new Error(`${configPath()} 里的 services 要是数组`);

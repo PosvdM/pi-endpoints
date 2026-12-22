@@ -1,6 +1,6 @@
 import type { Catalog } from "./catalog.ts";
-import { type LatestResult, mayReplace, pickLatest } from "./family.ts";
-import { isChatModel, resolveModel, serverHidden } from "./resolve.ts";
+import { type LatestResult, mayReplace, pickLatest, type Replacement } from "./family.ts";
+import { isChatModel, lacksLimits, resolveModel, serverHidden } from "./resolve.ts";
 import type { ServiceConfig } from "./service.ts";
 
 /**
@@ -21,4 +21,22 @@ export function latestFor(service: ServiceConfig, catalog: Catalog): LatestResul
 export function mayHaveLatest(service: ServiceConfig, catalog: Catalog): boolean {
 	const candidates = catalog.models.filter((model) => !serverHidden(model)).map((model) => model.id);
 	return mayReplace(service.enabled, candidates, catalog.models.map((model) => model.id));
+}
+
+/**
+ * 换上的新版查不到上下文或最大输出、自己也没有手动设置时，把旧版的手动设置复制给它，名称除外。直接修改 `service.overrides`，
+ * 返回沿用了旧版设置的新版 id。几个旧版换成同一个新版时，用第一个有手动设置的。
+ */
+export function carryOverrides(service: ServiceConfig, catalog: Catalog, replacements: readonly Replacement[]): string[] {
+	const carried: string[] = [];
+	for (const { from, to } of replacements) {
+		if (!service.overrides[from] || service.overrides[to]) continue;
+		const entry = catalog.models.find((model) => model.id === to);
+		if (!entry || !lacksLimits(resolveModel(service, entry, catalog))) continue;
+		const { name: _name, ...override } = structuredClone(service.overrides[from]);
+		if (Object.keys(override).length === 0) continue;
+		service.overrides[to] = override;
+		carried.push(to);
+	}
+	return carried;
 }
