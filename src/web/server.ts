@@ -1,9 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createRequire } from "node:module";
-import type { AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
 import type { Api, Model, ThinkingLevel } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { withBetas } from "../betas.ts";
@@ -14,6 +11,7 @@ import { type Endpoints, imageIds, typeLabel } from "../endpoints.ts";
 import { modelsDevStatus } from "../modelsdev.ts";
 import { isChatModel, type ResolvedModel, SUPPORTED_APIS, supportedLevels, toProviderModel } from "../resolve.ts";
 import { checkUpdate, VERSION } from "../version.ts";
+import { listenOnRandomPort } from "./listen.ts";
 
 export interface WebUI {
 	url: string;
@@ -21,20 +19,16 @@ export interface WebUI {
 }
 
 const PAGE = new URL("./page.html", import.meta.url);
-/** 页面自己的脚本和样式在 `src/web/app/` 下，只提供这一层里文件名符合 `APP_FILE` 的文件。 */
-const APP_DIR = new URL("./app/", import.meta.url);
-const APP_FILE = /^[a-z0-9-]+\.(?:js|css)$/;
-// 不命名为 require：转译成 CommonJS 的加载器里，模块作用域已经有同名参数。
-const resolveModule = createRequire(import.meta.url).resolve;
 /**
- * 页面用到的第三方模块，从本插件的 dependencies 里找 ESM 文件。page.html 的 import map 把包名指向这些地址。
- * htm 的 `require` 条件指向 UMD 文件，浏览器不能当模块导入，所以取同目录下的 `htm.module.js`。
+ * 静态文件的目录：`app` 是页面自己的脚本和样式；`vendor` 是页面用到的第三方模块，page.html 的 import map 把包名指向它们。
+ * 第三方模块随插件一起发布，不在运行时查找 npm 包：独立可执行版 pi 1.5 及更早版本里，扩展用 `createRequire()` 找不到自己的依赖。
+ * 只提供目录这一层里文件名符合 `STATIC_FILE` 的文件。
  */
-const VENDOR: Record<string, () => string> = {
-	"preact.js": () => resolveModule("preact"),
-	"hooks.js": () => resolveModule("preact/hooks"),
-	"htm.js": () => join(dirname(resolveModule("htm")), "htm.module.js"),
+const STATIC_DIRS: Record<string, URL> = {
+	app: new URL("./app/", import.meta.url),
+	vendor: new URL("./vendor/", import.meta.url),
 };
+const STATIC_FILE = /^[a-z0-9-]+\.(?:js|css)$/;
 const MAX_BODY = 1024 * 1024;
 const TEST_TIMEOUT_MS = 60_000;
 
@@ -60,11 +54,7 @@ export async function startWebUI(endpoints: Endpoints): Promise<WebUI> {
 			sendJson(response, status, { error: describeError(error) });
 		});
 	});
-	await new Promise<void>((resolve, reject) => {
-		server.once("error", reject);
-		server.listen(0, "127.0.0.1", () => resolve());
-	});
-	const { port } = server.address() as AddressInfo;
+	const port = await listenOnRandomPort(server);
 	return {
 		url: `http://127.0.0.1:${port}/?token=${token}`,
 		close: () =>
@@ -142,17 +132,10 @@ export function pagePolicy(html: string): string {
 
 function sendStatic(response: ServerResponse, pathname: string): void {
 	const [, dir, file = "", ...rest] = pathname.split("/");
-	let source: URL | string | undefined;
-	try {
-		if (rest.length === 0 && dir === "app" && APP_FILE.test(file)) source = new URL(file, APP_DIR);
-		else if (rest.length === 0 && dir === "vendor" && Object.hasOwn(VENDOR, file)) source = VENDOR[file]();
-	} catch {
-		// 依赖没装上时按文件不存在处理。
-	}
 	let body: Buffer;
 	try {
-		if (!source) throw new Error();
-		body = readFileSync(source);
+		if (rest.length || !Object.hasOwn(STATIC_DIRS, dir) || !STATIC_FILE.test(file)) throw new Error();
+		body = readFileSync(new URL(file, STATIC_DIRS[dir]));
 	} catch {
 		throw new HttpError(404, "没有这个文件");
 	}
