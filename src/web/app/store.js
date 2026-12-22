@@ -121,6 +121,24 @@ export function createStore({ token, fetch: fetchImpl = (...args) => globalThis.
 		return { data: { services, apis, version, loadError, defaultModel, modelsDev } };
 	}
 
+	/**
+	 * 服务删除、新建或改名成功后，整理以服务名为键的开关记录：改名时搬到新名下，其余情况清掉，免得同名的新服务沿用旧服务的记录。
+	 * @param {string} path
+	 * @param {Record<string, any>} body
+	 */
+	function settleRecords(path, body) {
+		if (path !== "removeService" && path !== "saveService") return;
+		const from = path === "removeService" ? body.name : body.previousName;
+		const to = path === "removeService" ? undefined : body.service?.name?.trim();
+		if (from === to) return;
+		for (const records of [latestTouched, latestFailed]) {
+			const had = from !== undefined && records.delete(from);
+			if (to === undefined) continue;
+			if (had) records.add(to);
+			else records.delete(to);
+		}
+	}
+
 	/** @param {string | null} text */
 	const errorOf = (text) => (text === null ? null : { text, id: ++ids });
 	/** @param {unknown} failure */
@@ -167,6 +185,7 @@ export function createStore({ token, fetch: fetchImpl = (...args) => globalThis.
 					...(options.okText && !result.refreshError ? { toast: { text: options.okText, id: ++ids } } : {}),
 				}));
 				if (latestOf) latestFailed.delete(latestOf);
+				settleRecords(path, body);
 				return result;
 			} catch (failure) {
 				const error = errorOf(messageOf(failure));

@@ -25,12 +25,13 @@ import {
 	type ServiceConfig,
 	type StateFile,
 } from "./config.ts";
+import { withConfigLock } from "./config-lock.ts";
 import { replaceModels } from "./defaults.ts";
 import type { LatestResult, Replacement } from "./family.ts";
 // 注入 pi 自带的模型目录和 models.dev 文件的位置，要在读取它们之前执行。
 import "./host-pi.ts";
 import { generateImages, IMAGE_API } from "./images.ts";
-import { latestFor, mayHaveLatest } from "./latest.ts";
+import { carryOverrides, latestFor, mayHaveLatest } from "./latest.ts";
 import { hasModelsDevData, loadModelsDev, updateModelsDev } from "./modelsdev.ts";
 import { hostSupportsNativePersistent, PERSISTENT_LEVEL, persistentEffortForModel, pickPersistentFallbackEffort } from "./persistent.ts";
 import {
@@ -79,7 +80,7 @@ type CacheFile = ReturnType<typeof loadCache>;
 
 /**
  * 插件的全部状态：配置、密钥、目录缓存，以及向 pi 注册服务商。
- * 可能同时运行多个 pi，所以每次修改前都重新读文件，在最新内容上改动。
+ * 可能同时运行多个 pi，所以每次修改都持有跨进程的锁，重新读文件，在最新内容上改动。
  */
 export class Endpoints {
 	config: EndpointsConfig = { services: [] };
@@ -87,6 +88,7 @@ export class Endpoints {
 	loadError?: string;
 	private auth: AuthFile = dict({});
 	private cache: CacheFile = dict({});
+	/** 最近一次刷新目录失败的原因。配置的问题不记在这里，由 `status()` 按当前配置检查。 */
 	private errors = new Map<string, string>();
 	private syncErrors = new Map<string, string>();
 	private registered = new Set<string>();
@@ -107,13 +109,14 @@ export class Endpoints {
 		loadModelsDev();
 		try {
 			this.reload();
-		} catch (error) {
-			this.loadError = describeError(error);
+		} catch {
+			// 原因已经记在 loadError，按空配置继续。
 		}
 	}
 
+	/** 读最新的文件并换进内存。配置或密钥文件损坏时抛出错误，内存不变。 */
 	private reload(): void {
-		this.commit(readFiles());
+		this.commit(this.readSnapshot());
 	}
 
 	private commit(files: Files): void {
@@ -123,9 +126,19 @@ export class Endpoints {
 		this.loadError = undefined;
 	}
 
-	/** 修改前调用：读最新的文件；文件损坏时拒绝修改。 */
-	private beginChange(): void {
-		this.commit(this.readSnapshot());
+	/**
+	 * 修改配置、密钥或缓存：持锁读最新的文件，由 `edit` 在快照上修改并保存，成功后把快照换进内存，再全量注册。
+	 * 文件损坏或 `edit` 抛出错误时内存不变，也不注册。
+	 */
+	private change<T>(edit: (files: Files) => T): T {
+		const result = withConfigLock(() => {
+			const files = this.readSnapshot();
+			const value = edit(files);
+			this.commit(files);
+			return value;
+		});
+		this.registerAll();
+		return result;
 	}
 
 	/** 读最新的文件快照，不换进内存。文件损坏时记下原因并拒绝，内存里的配置、密钥和缓存不变。 */
@@ -183,6 +196,8 @@ export class Endpoints {
 	private unregister(name: string): void {
 		if (this.registered.has(name) && !this.sync(name, () => this.pi.unregisterProvider(name))) return;
 		this.registered.delete(name);
+		// 从没注册成功过的服务没有调用注销，之前注册失败的原因也不再适用。
+		this.syncErrors.delete(name);
 		this.betas.delete(name);
 	}
 
@@ -200,9 +215,8 @@ export class Endpoints {
 
 	register(name: string): void {
 		const service = this.service(name);
-		const problem = service ? serviceProblem(service) : undefined;
-		if (problem) this.errors.set(name, problem);
-		const resolved = service && !problem && !service.disabled ? resolveKey(service, this.auth) : undefined;
+		const valid = service !== undefined && serviceProblem(service) === undefined;
+		const resolved = valid && !service.disabled ? resolveKey(service, this.auth) : undefined;
 		const models = service && resolved ? this.enabledModels(service) : [];
 		// 没有密钥时 pi 也能注册，但会让用户去 /login 输入密钥，和本插件的密钥管理冲突，所以不注册。
 		// 对话模型和图像模型都没有时也不注册。
@@ -354,9 +368,12 @@ export class Endpoints {
 		}
 		// 请求期间服务可能被删除、改名或换了地址，这时结果已经过期，不写缓存。
 		if (!this.isCurrent(service)) return catalog;
-		this.cache = loadCache();
-		this.cache[name] = catalog;
-		saveCache(this.cache);
+		withConfigLock(() => {
+			const cache = loadCache();
+			cache[name] = catalog;
+			saveCache(cache);
+			this.cache = cache;
+		});
 		this.errors.delete(name);
 		return catalog;
 	}
@@ -373,9 +390,9 @@ export class Endpoints {
 	 * （例如开关刚被关掉、写入失败）时传 false，拿不准就不换模型。
 	 */
 	async refreshForPage(name: string, options: { migrate?: boolean } = {}): Promise<string | undefined> {
-		this.beginChange();
+		this.reload();
 		let refreshError: string | undefined;
-		let replacements: Replacement[] = [];
+		let migration: Migration | undefined;
 		let claim: (() => boolean) | undefined;
 		try {
 			try {
@@ -384,12 +401,12 @@ export class Endpoints {
 				refreshError = describeError(error);
 			}
 			claim = await this.waitModelsDev();
-			if (refreshError === undefined && options.migrate !== false) replacements = this.migrateAndCommit(name);
+			if (refreshError === undefined && options.migrate !== false) migration = this.migrateAndCommit(name);
 		} finally {
 			claim?.();
 			this.registerAll();
 		}
-		if (replacements.length) await this.afterMigration(name, replacements, "live");
+		if (migration) await this.afterMigration(name, migration, "live");
 		return refreshError;
 	}
 
@@ -409,9 +426,9 @@ export class Endpoints {
 
 	/**
 	 * 在重新读取的文件快照上执行“每系最新”。有变化时返回改过启用列表的快照，没有变化或要推迟时返回 undefined。
-	 * 文件读不了时只记下原因，内存状态不变。
+	 * 文件读不了时只记下原因，内存状态不变。调用方要持有锁，直到保存完。
 	 */
-	private planFromFiles(name: string): { files: Files; plan: LatestResult } | undefined {
+	private planFromFiles(name: string): { files: Files; migration: Migration } | undefined {
 		let files: Files;
 		try {
 			files = readFiles();
@@ -422,41 +439,45 @@ export class Endpoints {
 		const service = files.config.services.find((item) => item.name === name);
 		const plan = service ? this.planLatest(service, files.cache[name]) : undefined;
 		if (!service || !plan) return undefined;
-		service.enabled = plan.enabled;
-		return { files, plan };
+		return { files, migration: applyPlan(service, files.cache[name], plan) };
 	}
 
 	/**
 	 * pi 联网刷新后的“每系最新”：只改磁盘。保存配置、替换 pi 设置里的旧模型，再提示用户；
 	 * 不改本进程的内存状态和返回给 pi 的模型列表，也不重新注册。pi 重新注册服务商时会取消它进行中的刷新，
 	 * 并让所有服务商做一次离线刷新，同一批里还没返回的服务就跳过了这轮联网刷新。新配置在新会话、`/reload`
-	 * 或本进程下一次经过 `beginChange()` 的修改时生效。写文件失败时放弃，不影响刷新。
+	 * 或本进程下一次修改配置时生效。写文件失败时放弃，不影响刷新。
 	 */
 	private async migrateOnDisk(name: string): Promise<void> {
-		const planned = this.planFromFiles(name);
-		if (!planned) return;
+		let migration: Migration | undefined;
 		try {
-			saveConfig(planned.files.config);
+			migration = withConfigLock(() => {
+				const planned = this.planFromFiles(name);
+				if (planned) saveConfig(planned.files.config);
+				return planned?.migration;
+			});
 		} catch {
 			return;
 		}
-		await this.afterMigration(name, planned.plan.replacements, "disk");
+		if (migration) await this.afterMigration(name, migration, "disk");
 	}
 
 	/** 显式入口（管理页刷新）的“每系最新”：先保存配置，成功后再把快照换进内存。不重新注册，由调用方负责。 */
-	private migrateAndCommit(name: string): Replacement[] {
-		const planned = this.planFromFiles(name);
-		if (!planned) return [];
-		saveConfig(planned.files.config);
-		this.commit(planned.files);
-		return planned.plan.replacements;
+	private migrateAndCommit(name: string): Migration | undefined {
+		return withConfigLock(() => {
+			const planned = this.planFromFiles(name);
+			if (!planned) return undefined;
+			saveConfig(planned.files.config);
+			this.commit(planned.files);
+			return planned.migration;
+		});
 	}
 
 	/**
 	 * 换掉模型之后：替换 pi 设置里的旧模型，并在 pi 的界面上提示。settings.json 读写不了时跳过，启用列表已经保存。
 	 * `disk` 表示只改了文件，运行中的 pi 要 /reload；`live` 表示已经注册到当前 pi。
 	 */
-	private async afterMigration(name: string, replacements: Replacement[], mode: "disk" | "live"): Promise<void> {
+	private async afterMigration(name: string, { replacements, carried }: Migration, mode: "disk" | "live"): Promise<void> {
 		// 旧版已经换掉，它的提醒记录不再需要。
 		forgetNotified(name, replacements.map(({ from }) => from));
 		try {
@@ -465,7 +486,8 @@ export class Endpoints {
 			// 只跳过这一步。
 		}
 		const changes = describeReplacements(replacements);
-		const message = mode === "disk" ? `${name}：${changes} 已写入配置，新会话生效，当前 pi 用 /reload` : `${name}：${changes}。当前会话请用 /model 切换`;
+		const result = mode === "disk" ? `${name}：${changes} 已写入配置，新会话生效，当前 pi 用 /reload` : `${name}：${changes}。当前会话请用 /model 切换`;
+		const message = carried.length ? `${result}。${carried.join("、")} 缺参数，已沿用旧版的手动设置` : result;
 		// 用 warning：pi 的 info 提示会被紧接着的下一条 info 覆盖。
 		this.tryNotify(message, "warning");
 	}
@@ -571,7 +593,7 @@ export class Endpoints {
 				catalogSize: catalog?.models.length,
 				enabled: service.enabled.length,
 				missing: catalog ? service.enabled.filter((id) => !ids.has(id)) : [],
-				error: this.errors.get(service.name),
+				error: serviceProblem(service) ?? this.errors.get(service.name),
 				syncError: this.syncErrors.get(service.name),
 			};
 		});
@@ -579,91 +601,84 @@ export class Endpoints {
 
 	/** 新建服务，或修改名为 `previousName` 的服务（可以改名）。 */
 	saveService(input: ServiceConfig, previousName?: string): ServiceConfig {
-		this.beginChange();
 		const service = normalizeService(input);
-		const problem = serviceProblem(service);
-		if (problem) throw new Error(problem);
-		// 带 previousName 是修改已有服务，不带是新建。
-		const existing = previousName === undefined ? undefined : this.service(previousName);
-		if (previousName !== undefined && !existing) throw new Error(`没有名为 ${previousName} 的服务`);
-		if (service.name !== previousName && this.service(service.name)) throw new Error(`已经有名为 ${service.name} 的服务`);
+		return this.change((files) => {
+			const { services } = files.config;
+			const problem = serviceProblem(service);
+			if (problem) throw new Error(problem);
+			// 带 previousName 是修改已有服务，不带是新建。
+			const existing = previousName === undefined ? undefined : requireIn(files, previousName);
+			const renamed = service.name !== previousName;
+			if (renamed && services.some((item) => item.name === service.name)) throw new Error(`已经有名为 ${service.name} 的服务`);
 
-		if (existing) {
-			// 编辑表单不带模型选择和服务开关，保留原来的。新建时按传入的 latestPerFamily 保存。
-			service.disabled = existing.disabled;
-			service.latestPerFamily = existing.latestPerFamily;
-			service.enabled = input.enabled ?? existing.enabled;
-			// 图像模型只由 setImageModel() 修改，改名时跟着服务走。
-			service.images = existing.images;
-			// 传了 overrides 时用 normalizeService() 整理过的（没有原型），没传时沿用原来的。
-			if (input.overrides == null) service.overrides = existing.overrides;
-			this.config.services[this.config.services.indexOf(existing)] = service;
-		} else {
-			this.config.services.push(service);
-		}
-		if (existing && previousName !== undefined && service.name !== previousName) {
-			this.moveEntry(this.auth, previousName, service.name, saveAuth);
-			this.moveEntry(this.cache, previousName, service.name, saveCache);
-			const error = this.errors.get(previousName);
-			this.errors.delete(previousName);
-			if (error) this.errors.set(service.name, error);
-		}
-		if (existing && existing.baseUrl !== service.baseUrl) {
+			if (existing) {
+				// 编辑表单不带模型选择和服务开关，保留原来的。新建时按传入的 latestPerFamily 保存。
+				service.disabled = existing.disabled;
+				service.latestPerFamily = existing.latestPerFamily;
+				service.enabled = input.enabled ?? existing.enabled;
+				// 图像模型只由 setImageModel() 修改，改名时跟着服务走。
+				service.images = existing.images;
+				// 传了 overrides 时用 normalizeService() 整理过的（没有原型），没传时沿用原来的。
+				if (input.overrides == null) service.overrides = existing.overrides;
+				services[services.indexOf(existing)] = service;
+			} else {
+				services.push(service);
+			}
 			// 换了地址，旧目录和旧错误都不再可信。
-			delete this.cache[service.name];
-			saveCache(this.cache);
-			this.errors.delete(service.name);
-		}
-		saveConfig(this.config);
-		// 提醒记录以配置保存成功为准：保存失败时服务仍是旧名，记录留在旧名下。
-		if (existing && previousName !== undefined && service.name !== previousName) renameNotified(previousName, service.name);
-		this.registerAll();
-		return service;
-	}
+			const moved = existing !== undefined && existing.baseUrl !== service.baseUrl;
+			if (renamed) saveRenamed(files, service.name, previousName, !moved);
+			else {
+				if (moved && setEntry(files.cache, service.name, undefined)) saveCache(files.cache);
+				saveConfig(files.config);
+			}
 
-	private moveEntry<T>(file: Record<string, T>, from: string, to: string, save: (value: Record<string, T>) => void): void {
-		if (!(from in file)) return;
-		file[to] = file[from];
-		delete file[from];
-		save(file);
+			if (renamed && previousName !== undefined) {
+				renameNotified(previousName, service.name);
+				const error = this.errors.get(previousName);
+				this.errors.delete(previousName);
+				if (error) this.errors.set(service.name, error);
+			}
+			if (moved) this.errors.delete(service.name);
+			return service;
+		});
 	}
 
 	removeService(name: string): void {
-		this.beginChange();
-		this.config.services = this.config.services.filter((service) => service.name !== name);
-		saveConfig(this.config);
-		// 配置保存成功，服务就已经删了；之后清密钥或缓存失败也不影响清掉提醒记录。
-		forgetNotified(name);
-		if (this.auth[name]) {
-			delete this.auth[name];
-			saveAuth(this.auth);
-		}
-		if (this.cache[name]) {
-			delete this.cache[name];
-			saveCache(this.cache);
-		}
-		this.errors.delete(name);
-		this.registerAll();
+		let failure: unknown;
+		this.change((files) => {
+			files.config.services = files.config.services.filter((service) => service.name !== name);
+			saveConfig(files.config);
+			// 配置保存成功，服务就已经删了。之后清密钥或缓存失败时，照常更新内存和注册，最后再报错。
+			forgetNotified(name);
+			this.errors.delete(name);
+			try {
+				if (setEntry(files.auth, name, undefined)) saveAuth(files.auth);
+				if (setEntry(files.cache, name, undefined)) saveCache(files.cache);
+			} catch (error) {
+				failure = error;
+			}
+		});
+		// 注销失败时保留原因，见 unregister()；其余的同步错误属于已经删除的服务。
+		if (!this.registered.has(name)) this.syncErrors.delete(name);
+		if (failure !== undefined) throw new Error(`服务 ${name} 已删除，但清理它的密钥或目录缓存失败：${describeError(failure)}`);
 	}
 
 	/** 写入密钥；传空字符串表示删除。 */
 	setKey(name: string, apiKey: string): void {
-		this.beginChange();
-		this.requireService(name);
-		const trimmed = apiKey.trim();
-		if (trimmed) this.auth[name] = { apiKey: trimmed };
-		else delete this.auth[name];
-		saveAuth(this.auth);
-		this.registerAll();
+		this.change((files) => {
+			requireIn(files, name);
+			const trimmed = apiKey.trim();
+			setEntry(files.auth, name, trimmed ? { apiKey: trimmed } : undefined);
+			saveAuth(files.auth);
+		});
 	}
 
 	/** 停用或启用整个服务。 */
 	setServiceDisabled(name: string, disabled: boolean): void {
-		this.beginChange();
-		const service = this.requireService(name);
-		service.disabled = disabled || undefined;
-		saveConfig(this.config);
-		this.registerAll();
+		this.change((files) => {
+			requireIn(files, name).disabled = disabled || undefined;
+			saveConfig(files.config);
+		});
 	}
 
 	/**
@@ -694,38 +709,42 @@ export class Endpoints {
 		requireIn(this.readSnapshot(), name);
 		// 开关还没保存（或者不改开关），needsModelsDev() 不一定把这个服务算进去，所以不检查是否需要。认领留到真正注册时。
 		const claim = run ? await this.waitModelsDev(true) : undefined;
-		const files = this.readSnapshot();
-		const service = requireIn(files, name);
-		if (on !== undefined) service.latestPerFamily = on || undefined;
-		const plan = run ? this.planLatest(service, files.cache[name], true) : undefined;
-		if (on === undefined && !plan) {
-			// 没有可换的模型时不写文件；models.dev 刚更新、还没人为它注册过时照样全量注册。
-			if (claim?.()) this.registerAll();
-			return [];
-		}
-		if (plan) service.enabled = plan.enabled;
-		saveConfig(files.config);
-		this.commit(files);
-		claim?.();
-		this.registerAll();
-		if (plan) await this.afterMigration(name, plan.replacements, "live");
-		return plan?.replacements ?? [];
+		const saved = withConfigLock(() => {
+			const files = this.readSnapshot();
+			const service = requireIn(files, name);
+			if (on !== undefined) service.latestPerFamily = on || undefined;
+			const plan = run ? this.planLatest(service, files.cache[name], true) : undefined;
+			// 没有可换的模型、也不改开关时不写文件。
+			if (on === undefined && !plan) return undefined;
+			const migration = plan && applyPlan(service, files.cache[name], plan);
+			saveConfig(files.config);
+			this.commit(files);
+			return { migration };
+		});
+		// 没有写文件时，models.dev 刚更新、还没人为它注册过才全量注册。
+		const claimed = claim?.();
+		if (saved || claimed) this.registerAll();
+		if (saved?.migration) await this.afterMigration(name, saved.migration, "live");
+		return saved?.migration?.replacements ?? [];
 	}
 
 	setEnabled(name: string, id: string, enabled: boolean): void {
-		this.beginChange();
-		const service = this.requireService(name);
-		// 目录里没有、也还没启用的 id 不在 models() 里，按 { id } 单独解析，同样检查类型。
-		const model = enabled ? (this.models(name).find((item) => item.id === id) ?? resolveModel(service, { id }, this.cache[name])) : undefined;
-		if (model && !isChatModel(model)) throw new Error(`${id} 是${typeLabel(model.modelType)}，pi 不能拿它对话`);
-		const set = new Set(service.enabled);
-		if (enabled) set.add(id);
-		else set.delete(id);
-		service.enabled = [...set];
-		saveConfig(this.config);
-		// 停用了旧版，用户已经处理过它的新版提醒。
-		if (!enabled) forgetNotified(name, [id]);
-		this.registerAll();
+		this.change((files) => {
+			const service = requireIn(files, name);
+			if (enabled) {
+				// 目录里没有的 id 按 { id } 单独解析，同样检查类型。
+				const catalog = files.cache[name];
+				const model = resolveModel(service, catalog?.models.find((item) => item.id === id) ?? { id }, catalog);
+				if (!isChatModel(model)) throw new Error(`${id} 是${typeLabel(model.modelType)}，pi 不能拿它对话`);
+			}
+			const set = new Set(service.enabled);
+			if (enabled) set.add(id);
+			else set.delete(id);
+			service.enabled = [...set];
+			saveConfig(files.config);
+			// 停用了旧版，用户已经处理过它的新版提醒。
+			if (!enabled) forgetNotified(name, [id]);
+		});
 	}
 
 	/**
@@ -733,37 +752,43 @@ export class Endpoints {
 	 * 手工写坏的 `images` 先报错，免得把坏的项一起写回去。
 	 */
 	setImageModel(name: string, id: string, enabled: boolean): void {
-		this.beginChange();
-		const service = this.requireService(name);
-		const problem = imagesProblem(service.images);
-		if (problem) throw new Error(problem);
-		const trimmed = id.trim();
-		if (enabled && !trimmed) throw new Error("图像模型的 ID 不能为空");
-		const current = service.images ?? [];
-		const list = !enabled ? current.filter((item) => item !== trimmed) : current.includes(trimmed) ? current : [...current, trimmed];
-		service.images = list.length ? list : undefined;
-		saveConfig(this.config);
-		this.registerAll();
+		this.change((files) => {
+			const service = requireIn(files, name);
+			const problem = imagesProblem(service.images);
+			if (problem) throw new Error(problem);
+			const trimmed = id.trim();
+			if (enabled && !trimmed) throw new Error("图像模型的 ID 不能为空");
+			const current = service.images ?? [];
+			const list = !enabled ? current.filter((item) => item !== trimmed) : current.includes(trimmed) ? current : [...current, trimmed];
+			service.images = list.length ? list : undefined;
+			saveConfig(files.config);
+		});
 	}
 
 	setOverride(name: string, id: string, override: ModelOverride | undefined): void {
-		this.beginChange();
-		const service = this.requireService(name);
-		if (override && Object.keys(override).length) {
-			validateOverride(override);
-			service.overrides[id] = override;
-		} else {
-			delete service.overrides[id];
-		}
-		saveConfig(this.config);
-		this.registerAll();
+		this.change((files) => {
+			const service = requireIn(files, name);
+			if (override && Object.keys(override).length) {
+				validateOverride(override);
+				service.overrides[id] = override;
+			} else {
+				delete service.overrides[id];
+			}
+			saveConfig(files.config);
+		});
 	}
+}
 
-	private requireService(name: string): ServiceConfig {
-		const service = this.service(name);
-		if (!service) throw new Error(`没有名为 ${name} 的服务`);
-		return service;
-	}
+/** “每系最新”做的替换，以及其中沿用了旧版手动设置的新版 id。 */
+interface Migration {
+	replacements: Replacement[];
+	carried: string[];
+}
+
+/** 把算出的替换写进快照里的服务配置。 */
+function applyPlan(service: ServiceConfig, catalog: Catalog | undefined, plan: LatestResult): Migration {
+	service.enabled = plan.enabled;
+	return { replacements: plan.replacements, carried: catalog ? carryOverrides(service, catalog, plan.replacements) : [] };
 }
 
 interface Files {
@@ -775,6 +800,42 @@ interface Files {
 /** 读配置、密钥和目录缓存三个文件，不改内存状态。配置或密钥文件损坏时抛出错误。 */
 function readFiles(): Files {
 	return { config: loadConfig(), auth: loadAuth(), cache: loadCache() };
+}
+
+/** 设置或删除（`value` 为 undefined）一项，返回内容有没有变化。 */
+function setEntry<T>(file: Record<string, T>, name: string, value: NoInfer<T> | undefined): boolean {
+	if (value === undefined) return name in file && delete file[name];
+	file[name] = value;
+	return true;
+}
+
+/**
+ * 保存新建或改名的服务。三个文件不能一起提交，以 `endpoints.json` 为准，保证任何一步失败或进程中途退出时，
+ * 配置里的服务都能找到自己的密钥：先把密钥和目录复制到新名下，再保存配置，最后删除旧名下的。
+ * 新名下可能有以前没清理干净的密钥和目录，一律换掉，否则旧密钥会发到新服务的地址。
+ */
+function saveRenamed(files: Files, name: string, previousName: string | undefined, keepCatalog: boolean): void {
+	const { auth, cache } = files;
+	const saveEntries = () => {
+		if (setEntry(auth, name, previousName === undefined ? undefined : auth[previousName])) saveAuth(auth);
+		if (setEntry(cache, name, previousName === undefined || !keepCatalog ? undefined : cache[previousName])) saveCache(cache);
+	};
+	const removeEntries = (from: string) => {
+		try {
+			if (setEntry(auth, from, undefined)) saveAuth(auth);
+			if (setEntry(cache, from, undefined)) saveCache(cache);
+		} catch {
+			// 留下的项不属于任何服务，以后新建同名服务时会清掉。
+		}
+	};
+	try {
+		saveEntries();
+		saveConfig(files.config);
+	} catch (error) {
+		removeEntries(name);
+		throw error;
+	}
+	if (previousName !== undefined) removeEntries(previousName);
 }
 
 /**
@@ -792,13 +853,14 @@ const replacementKey = ({ from, to }: Replacement) => `${from}\n${to}`;
 const isRecent = (item: NotifiedUpdate, now: number) => now - item.at >= 0 && now - item.at < RENOTIFY_MS;
 
 /**
- * 改 `endpoints-state.json`：重新读取，`edit` 返回真时写回。多个 pi 之间不加锁；读写失败时忽略，
- * 最坏是同一个新版多提示一次。
+ * 持锁改 `endpoints-state.json`：重新读取，`edit` 返回真时写回。读写失败时忽略，最坏是同一个新版多提示一次。
  */
 function editState(edit: (state: StateFile) => boolean): void {
 	try {
-		const state = loadState();
-		if (edit(state)) saveState(state);
+		withConfigLock(() => {
+			const state = loadState();
+			if (edit(state)) saveState(state);
+		});
 	} catch {
 		// 见上。
 	}

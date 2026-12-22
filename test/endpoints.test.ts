@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { escapeConfigValue, normalizeRoot } from "../src/config.ts";
@@ -269,6 +269,90 @@ describe("Endpoints 的校验和并发", () => {
 		endpoints.saveService({ name: "a", baseUrl: "https://new.test", enabled: [], overrides: {} });
 		expect(endpoints.status().find((status) => status.name === "a")?.error).toBeUndefined();
 		expect(endpoints.status().find((status) => status.name === "b")?.error).toContain("down");
+	});
+
+	it("配置错误修好后不再显示，之前的刷新错误照旧", async () => {
+		const write = (baseUrl: string) =>
+			writeFileSync(join(temp.dir, "endpoints.json"), JSON.stringify({ services: [{ name: "a", baseUrl, enabled: ["m"], overrides: {} }] }));
+		vi.stubGlobal("fetch", async () => new Response("down", { status: 503 }));
+		write("ftp://a.test");
+		const endpoints = new Endpoints(fakePi().pi);
+		endpoints.registerAll();
+		expect(endpoints.status()[0].error).toContain("http");
+		endpoints.saveService({ name: "a", baseUrl: "https://a.test", overrides: {} } as never, "a");
+		expect(endpoints.status()[0].error).toBeUndefined();
+
+		endpoints.setKey("a", "k");
+		await expect(endpoints.refresh("a")).rejects.toThrow();
+		expect(endpoints.status()[0].error).toContain("down");
+		endpoints.setEnabled("a", "n", true);
+		expect(endpoints.status()[0].error).toContain("down");
+	});
+
+	describe("保存中途失败", () => {
+		/** 临时文件的位置被目录占住，写入失败；返回解除的函数。 */
+		const block = (file: string) => {
+			const path = join(temp.dir, `${file}.${process.pid}.tmp`);
+			mkdirSync(path);
+			return () => rmSync(path, { recursive: true });
+		};
+		const read = (file: string) => JSON.parse(readFileSync(join(temp.dir, file), "utf8"));
+		function setup() {
+			writeFileSync(join(temp.dir, "endpoints.json"), JSON.stringify({ services: [{ name: "a", baseUrl: "https://a.test", enabled: ["m"], overrides: {} }] }));
+			writeFileSync(join(temp.dir, "endpoints-auth.json"), JSON.stringify({ a: { apiKey: "sk-a" } }));
+			writeFileSync(join(temp.dir, "endpoints-cache.json"), JSON.stringify({ a: { baseUrl: "https://a.test", fetchedAt: 1, codex: false, models: [{ id: "m" }] } }));
+			const fake = fakePi();
+			const endpoints = new Endpoints(fake.pi);
+			endpoints.registerAll();
+			return { ...fake, endpoints };
+		}
+		const rename = (endpoints: Endpoints) => endpoints.saveService({ name: "b", baseUrl: "https://a.test" } as never, "a");
+
+		it.each(["endpoints.json", "endpoints-auth.json", "endpoints-cache.json"])("改名时 %s 写不了：磁盘和内存里都还是旧名，密钥和目录还在", (file) => {
+			const { endpoints, providers } = setup();
+			const unblock = block(file);
+			expect(() => rename(endpoints)).toThrow();
+			unblock();
+			for (const current of [endpoints, new Endpoints(fakePi().pi)]) {
+				expect(current.config.services.map((service) => service.name)).toEqual(["a"]);
+				expect(current.apiKey("a")).toBe("sk-a");
+				expect(current.catalog("a")?.models).toEqual([{ id: "m" }]);
+			}
+			expect([...providers.keys()]).toEqual(["a"]);
+			// 解除后可以重试，不留下旧名下的密钥。
+			rename(endpoints);
+			expect(endpoints.apiKey("b")).toBe("sk-a");
+			expect(read("endpoints-auth.json")).toEqual({ b: { apiKey: "sk-a" } });
+			expect(Object.keys(read("endpoints-cache.json"))).toEqual(["b"]);
+		});
+
+		it("删除时密钥清不掉：报错，服务照样删除并注销；再新建同名服务时不沿用旧密钥和旧目录", () => {
+			const { endpoints, providers } = setup();
+			const unblock = block("endpoints-auth.json");
+			expect(() => endpoints.removeService("a")).toThrow("已删除，但清理");
+			unblock();
+			expect(endpoints.config.services).toEqual([]);
+			expect(providers.size).toBe(0);
+			expect(read("endpoints-auth.json")).toHaveProperty("a");
+			endpoints.saveService({ name: "a", baseUrl: "https://other.test", enabled: ["m"], overrides: {} });
+			expect(endpoints.apiKey("a")).toBeUndefined();
+			expect(endpoints.catalog("a")).toBeUndefined();
+			expect(read("endpoints-auth.json")).toEqual({});
+		});
+	});
+
+	it("注册失败的服务删除后，新建同名服务不显示旧的注册错误", () => {
+		const { pi } = fakePi();
+		pi.registerProvider = () => {
+			throw new Error("注册被拒绝");
+		};
+		const endpoints = new Endpoints(pi);
+		endpoints.saveService({ name: "a", baseUrl: "https://a.test", enabled: ["m"], overrides: {} });
+		endpoints.setKey("a", "k");
+		expect(endpoints.status()[0].syncError).toContain("注册被拒绝");
+		endpoints.removeService("a");
+		endpoints.saveService({ name: "a", baseUrl: "https://a.test", enabled: ["m"], overrides: {} });
+		expect(endpoints.status()[0].syncError).toBeUndefined();
 	});
 
 	it("另一个 pi 进程的修改不会被覆盖", () => {
@@ -643,8 +727,9 @@ describe("图像模型", () => {
 		const config = JSON.parse(readFileSync(join(temp.dir, "endpoints.json"), "utf8"));
 		config.services[0].images = ["img", " bad "];
 		writeFileSync(join(temp.dir, "endpoints.json"), JSON.stringify(config));
-		// 修改操作先读进坏配置再报错，注册还没更新。
 		expect(() => endpoints.setImageModel("relay", "other", true)).toThrow("首尾有空格");
+		// 别的修改成功后，内存换成了坏配置。之前注册的 refreshModels 可能还会被 pi 调用。
+		endpoints.setEnabled("relay", "m", true);
 		const models = await refresh?.({ allowNetwork: false, signal: new AbortController().signal } as never);
 		expect(models?.map((model) => model.id)).toEqual(["m"]);
 	});
