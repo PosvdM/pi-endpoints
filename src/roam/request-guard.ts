@@ -39,14 +39,33 @@ export function isSendable(key: string): boolean {
 	return [...key].every((char) => char >= " " && char <= "\u00ff" && char !== "\u007f");
 }
 
-/** 短于这个长度的密钥无法从文字里可靠地去掉。 */
+const REDACTED = "[redacted]";
+
+/** 短于这个长度的密钥（如本地服务的 `1234`）只在独立出现时去掉，否则会改坏正常的单词和数字。 */
 const SHORTEST_KEY = 6;
 
-/** 去掉 `text` 里的密钥。密钥太短时整段不显示。 */
+/** pi-ai 截断过长的服务端原文时加的标记。 */
+const TRUNCATED = /\.\.\. \[truncated \d+ chars\]/;
+
+/** 去掉 `text` 里的密钥，包括 URL 编码和 JSON 转义的写法，以及在末尾或截断处只剩前半段的。 */
 export function redactKey(text: string, key: string): string {
 	if (key === "") return text;
-	if (key.length < SHORTEST_KEY) return "[redacted]";
+	// 长的写法先替换：转义后的写法可能包含原样的密钥，先换原样的会留下多余的反斜杠。
+	const forms = [...new Set([JSON.stringify(key).slice(1, -1), encodeURIComponent(key), key])].sort((a, b) => b.length - a.length);
 	let clean = text;
-	for (const form of new Set([key, encodeURIComponent(key), JSON.stringify(key).slice(1, -1)])) clean = clean.replaceAll(form, "[redacted]");
+	for (const form of forms) {
+		if (key.length < SHORTEST_KEY) {
+			clean = clean.replace(new RegExp(`(?<!\\w)${form.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}(?!\\w)`, "g"), REDACTED);
+			continue;
+		}
+		clean = clean.replaceAll(form, REDACTED);
+		const cut = clean.search(TRUNCATED);
+		const end = cut === -1 ? clean.length : cut;
+		for (let length = Math.min(form.length - 1, end); length >= SHORTEST_KEY; length--) {
+			if (!clean.startsWith(form.slice(0, length), end - length)) continue;
+			clean = clean.slice(0, end - length) + REDACTED + clean.slice(end);
+			break;
+		}
+	}
 	return clean;
 }

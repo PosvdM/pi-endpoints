@@ -36,11 +36,15 @@ it("只放行服务地址下的请求", async () => {
 	assert.equal(await (await fetch(`${root}/v1/models`)).text(), "ok");
 });
 
-it("去掉原样、URL 编码和 JSON 转义的密钥，太短的密钥整段不显示", () => {
+it("去掉原样、URL 编码和 JSON 转义的密钥，太短的密钥只在独立出现时去掉", () => {
 	assert.equal(redactKey('a sk+12/34"5 b', 'sk+12/34"5'), "a [redacted] b");
 	assert.equal(redactKey("?key=sk%2B12%2F345", "sk+12/345"), "?key=[redacted]");
 	assert.equal(redactKey('{"k":"sk\\"12345"}', 'sk"12345'), '{"k":"[redacted]"}');
-	assert.equal(redactKey("the cat sat", "cat"), "[redacted]");
+	assert.equal(redactKey("the cat sat on a category", "cat"), "the [redacted] sat on a category");
+	assert.equal(redactKey('{"k":"sk-end\\\\"}', "sk-end\\"), '{"k":"[redacted]"}');
+	assert.equal(redactKey("bad key sk-end\\", "sk-end\\"), "bad key [redacted]");
+	assert.equal(redactKey("bad key sk-test-0123... [truncated 90 chars]", "sk-test-0123456789"), "bad key [redacted]... [truncated 90 chars]");
+	assert.equal(redactKey("bad key sk-test-0123", "sk-test-0123456789"), "bad key [redacted]");
 	assert.equal(redactKey("nothing", ""), "nothing");
 });
 

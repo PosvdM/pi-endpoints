@@ -16,7 +16,7 @@ import {
 import { withBetas } from "../betas.ts";
 import { baseUrlFor } from "../service.ts";
 import { PROVIDER_NAME, PROVIDER_TYPE } from "./contract.ts";
-import { guardedFetch, redactKey } from "./request-guard.ts";
+import { guardedFetch, OutsideAddress, redactKey } from "./request-guard.ts";
 import type { ServiceModel } from "./service-models.ts";
 
 /** 每个协议的请求实现，第一次请求时才加载。 */
@@ -54,7 +54,7 @@ export function serviceProvider(fetch?: typeof globalThis.fetch): Provider {
 			async () => {
 				const { betas = [], baseUrl: root, ...rest } = model as ServiceModel;
 				const sent = { ...rest, baseUrl: baseUrlFor(root, model.api) };
-				const guarded = { ...withBetas(options, [...betas]), fetch: guardedFetch(root, options?.fetch ?? fetch) } as O;
+				const guarded = { ...withBetas(options, [...betas]), fetch: answeringRedirects(guardedFetch(root, options?.fetch ?? fetch)) } as O;
 				return redacted(run(streamsOf(model.api), sent, guarded), options?.apiKey ?? "");
 			},
 			undefined,
@@ -72,16 +72,57 @@ export function serviceProvider(fetch?: typeof globalThis.fetch): Provider {
 	};
 }
 
-/** 错误信息会留在会话记录里，服务端可能在里面回显密钥，转发前去掉。 */
-async function* redacted(events: AsyncIterable<AssistantMessageEvent>, key: string): AsyncGenerator<AssistantMessageEvent> {
-	for await (const event of events) yield event.type === "error" ? { ...event, error: cleaned(event.error, key) } : event;
+/**
+ * 把被拒绝的跳转变成 HTTP 400 的回答。直接抛错时，SDK 会包装成 “Connection error.”，pi-ai 和会话都把它当作临时故障反复重试。
+ * 会话记录能被没有“配置”权限的人看到，所以文字里不写对方的地址。
+ */
+function answeringRedirects(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
+	return async (input, init) => {
+		try {
+			return await fetch(input, init);
+		} catch (error) {
+			if (!(error instanceof OutsideAddress)) throw error;
+			const message = "The service redirects to another address. Requests are only sent to the address set for this service.";
+			return Response.json({ type: "error", error: { type: "redirect_refused", message } }, { status: 400 });
+		}
+	};
 }
 
-function cleaned(message: AssistantMessage, key: string): AssistantMessage {
-	const { errorMessage, diagnostics } = message;
-	return {
-		...message,
-		...(errorMessage === undefined ? {} : { errorMessage: redactKey(errorMessage, key) }),
-		...(diagnostics === undefined ? {} : { diagnostics: JSON.parse(redactKey(JSON.stringify(diagnostics), key)) as typeof diagnostics }),
+/** 错误信息会留在会话记录里，服务端可能在里面回显密钥，转发前去掉。回答成功时，`diagnostics` 里也可能有之前失败的那次请求的报错。 */
+async function* redacted(events: AsyncIterable<AssistantMessageEvent>, key: string): AsyncGenerator<AssistantMessageEvent> {
+	const cleaned = cleaner(key);
+	for await (const event of events) {
+		if (event.type === "error") yield { ...event, error: cleaned(event.error) };
+		else if (event.type === "done") yield { ...event, message: cleaned(event.message) };
+		else {
+			const partial = cleaned(event.partial);
+			yield partial === event.partial ? event : { ...event, partial };
+		}
+	}
+}
+
+/**
+ * 去掉消息的 `errorMessage` 和 `diagnostics` 里的密钥，两项都没有时原样返回。同一次回答的每个事件带的是同一份 `diagnostics`，
+ * 只处理一次。
+ */
+function cleaner(key: string): (message: AssistantMessage) => AssistantMessage {
+	let last: { readonly from: AssistantMessage["diagnostics"]; readonly to: AssistantMessage["diagnostics"] } | undefined;
+	return (message) => {
+		const { errorMessage, diagnostics } = message;
+		if (errorMessage === undefined && diagnostics === undefined) return message;
+		if (diagnostics !== undefined && last?.from !== diagnostics) last = { from: diagnostics, to: withoutKeyIn(diagnostics, key) };
+		return {
+			...message,
+			...(errorMessage === undefined ? {} : { errorMessage: redactKey(errorMessage, key) }),
+			...(diagnostics === undefined ? {} : { diagnostics: last?.to }),
+		};
 	};
+}
+
+/** 逐个替换 `value` 里的字符串，结构不变。 */
+function withoutKeyIn<T>(value: T, key: string): T {
+	if (typeof value === "string") return redactKey(value, key) as T;
+	if (Array.isArray(value)) return value.map((item) => withoutKeyIn(item, key)) as T;
+	if (typeof value !== "object" || value === null) return value;
+	return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, withoutKeyIn(item, key)])) as T;
 }

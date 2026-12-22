@@ -45,8 +45,12 @@ function definition(entry: CatalogModel): Model<string> {
 const TOOL: Tool = { name: "add", description: "Adds", parameters: { type: "object", properties: { a: { type: "number" } }, required: ["a"] } };
 
 function ask(model: Model<string>, options: Record<string, unknown> = {}): Promise<AssistantMessage> {
-	const context = { systemPrompt: "Be brief.", messages: [{ role: "user" as const, content: "hi", timestamp: 1 }], tools: [TOOL] };
-	return ownModels(model).streamSimple(model, context, { apiKey: KEY, maxRetries: 0, ...options }).result();
+	return streamed(model, options).result();
+}
+
+function streamed(model: Model<string>, options: Record<string, unknown> = {}, tool: Tool = TOOL) {
+	const context = { systemPrompt: "Be brief.", messages: [{ role: "user" as const, content: "hi", timestamp: 1 }], tools: [tool] };
+	return ownModels(model).streamSimple(model, context, { apiKey: KEY, maxRetries: 0, ...options });
 }
 
 /** 像会话进程那样经过 `Models` 发请求。 */
@@ -63,6 +67,15 @@ function only(): Received & { readonly json: Record<string, any> } {
 	const [request] = service.requests;
 	return { ...request!, json: JSON.parse(request!.body) as Record<string, any> };
 }
+
+const ANTHROPIC_ANSWER = [
+	{ event: "message_start", data: { type: "message_start", message: { id: "a1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 1, output_tokens: 0 } } } },
+	{ event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+	{ event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } } },
+	{ event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+	{ event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
+	{ event: "message_stop", data: { type: "message_stop" } },
+];
 
 describe("每个协议的请求", () => {
 	it("openai-responses：地址加 /v1，思考档位照目录发送", async () => {
@@ -105,18 +118,9 @@ describe("每个协议的请求", () => {
 		assert.equal(request.json.model, "some-model");
 	});
 
-	const anthropicAnswer = [
-		{ event: "message_start", data: { type: "message_start", message: { id: "a1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 1, output_tokens: 0 } } } },
-		{ event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
-		{ event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } } },
-		{ event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
-		{ event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
-		{ event: "message_stop", data: { type: "message_stop" } },
-	];
-
 	it("anthropic-messages：用根地址，上下文超过 200K 时追加 1M beta，保留 pi 生成的 beta", async () => {
 		service.answer = (_request, response) => {
-			sse(response, anthropicAnswer);
+			sse(response, ANTHROPIC_ANSWER);
 			return true;
 		};
 		const answer = await ask(definition({ id: "claude/claude-opus-5-5", ownedBy: "anthropic", contextWindow: 1000000 }), { sessionId: "s1", reasoning: "high" });
@@ -133,7 +137,7 @@ describe("每个协议的请求", () => {
 
 	it("anthropic-messages：上下文不超过 200K 或不是 Claude 时不加 1M beta", async () => {
 		service.answer = (_request, response) => {
-			sse(response, anthropicAnswer);
+			sse(response, ANTHROPIC_ANSWER);
 			return true;
 		};
 		await ask(definition({ id: "claude-opus-5-5", contextWindow: 200000 }));
@@ -182,9 +186,12 @@ for (const entry of PROTOCOLS) {
 				response.end();
 				return true;
 			};
-			const answer = await ask(definition(entry));
+			const answer = await ask(definition(entry), { maxRetries: 2 });
 			assert.equal(answer.stopReason, "error");
 			assert.equal(other.requests.length, 0);
+			assert.equal(service.requests.length, 1, "不重试");
+			assert.match(answer.errorMessage ?? "", /redirects to another address/);
+			assert.doesNotMatch(answer.errorMessage ?? "", /connection.?error|127\.0\.0\.1/i);
 		} finally {
 			await other.close();
 		}
@@ -200,4 +207,56 @@ it("密钥附带的地址优先于模型定义里的旧地址", async () => {
 	const answer = await ask(stale);
 	assert.equal(answer.errorMessage, undefined);
 	assert.equal(only().path, "/v1/chat/completions");
+});
+
+describe("回答里的诊断信息", () => {
+	const STRICT = { ...TOOL, parameters: { ...TOOL.parameters, additionalProperties: false }, constrainedSampling: { type: "json_schema", strict: "prefer" } } as unknown as Tool;
+	const model = () => ({ ...definition({ id: "claude-opus-5-5", ownedBy: "anthropic" }), compat: { ...BUILTIN.compat, supportsStrictTools: true } }) as unknown as Model<string>;
+
+	/** 第一次请求因严格工具被拒绝，报错里有密钥；pi-ai 去掉严格模式再试，得到 `second`。 */
+	const fallback = (key: string, second: (response: Parameters<typeof json>[0]) => void) => {
+		service.answer = (_request, response) => {
+			if (service.requests.length === 1) json(response, 400, { type: "error", error: { type: "invalid_request_error", message: `Too many strict tools (30) for ${key}` } });
+			else second(response);
+			return true;
+		};
+	};
+
+	it("重试成功时，每个事件和最终回答里都没有密钥", async () => {
+		fallback(KEY, (response) => sse(response, ANTHROPIC_ANSWER));
+		const stream = streamed(model(), {}, STRICT);
+		const types: string[] = [];
+		for await (const event of stream) {
+			types.push(event.type);
+			assert.ok(!JSON.stringify(event).includes(KEY), event.type);
+		}
+		assert.ok(types.includes("text_delta") && types.at(-1) === "done", types.join());
+		const answer = await stream.result();
+		assert.equal(answer.stopReason, "stop");
+		assert.match(JSON.stringify(answer.diagnostics), /Too many strict tools \(30\) for \[redacted\]/);
+	});
+
+	for (const key of ["1234", "sk-test-backslash\\", KEY]) {
+		it(`重试失败时保留真实错误，密钥 ${key}`, async () => {
+			fallback(key, (response) => json(response, 500, { type: "error", error: { type: "api_error", message: `upstream down, key ${key}` } }));
+			const answer = await streamed(model(), { apiKey: key }, STRICT).result();
+			assert.equal(answer.stopReason, "error");
+			assert.match(answer.errorMessage ?? "", /upstream down, key \[redacted\]/);
+			assert.match(JSON.stringify(answer.diagnostics), /Too many strict tools \(30\) for \[redacted\]/);
+			assert.ok(!JSON.stringify(answer).includes(JSON.stringify(key).slice(1, -1)));
+		});
+	}
+});
+
+it("选长缓存时，Claude 的请求带 1 小时的 ttl，短缓存不带", async () => {
+	service.answer = (_request, response) => {
+		sse(response, ANTHROPIC_ANSWER);
+		return true;
+	};
+	const model = definition({ id: "claude/claude-opus-5-6", ownedBy: "anthropic" });
+	for (const cacheRetention of ["long", "short"]) await ask(model, { cacheRetention });
+	const controls = service.requests.map(({ body }) => [...body.matchAll(/"cache_control":(\{[^}]*\})/g)].map(([, control]) => control));
+	assert.ok(controls[0]!.length > 0);
+	assert.deepEqual([...new Set(controls[0])], ['{"type":"ephemeral","ttl":"1h"}']);
+	assert.deepEqual([...new Set(controls[1])], ['{"type":"ephemeral"}']);
 });
