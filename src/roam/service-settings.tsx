@@ -54,25 +54,26 @@ export function ServiceSettingsPart({ thing, held, readOnly }: ThingSettingsProp
 	const refreshing = useAction(manage);
 	const text = useMessageText();
 	const problem = settings?.problem ?? null;
-	// 刷新失败的原因通常也记在 `settings.problem` 里，只显示那一份。记下看到过的原因，恢复后点击时的旧错误也不再显示。
-	const [recorded, setRecorded] = useState<string>();
-	const current = problem === null ? undefined : text(problem.message);
-	if (current !== undefined && current !== recorded) setRecorded(current);
+	// 点击刷新后的错误通常也记在 `settings.problem` 里，只显示那一份。记过的错误由 `problem` 接管，之后 `problem` 换成别的原因
+	// 或者恢复，它都不再显示，直到下次点击。
+	const [takenOver, setTakenOver] = useState<string>();
+	const failed = refreshing.error;
+	if (failed !== undefined && failed !== takenOver && problem !== null && failed === text(problem.message)) setTakenOver(failed);
+	const refresh = (run: Manage["refreshModels"]) => {
+		setTakenOver(undefined);
+		void refreshing.run((ctx) => run({}, ctx));
+	};
 	return (
 		<Stack align="stretch" data-endpoints-settings="" gap="small">
 			<RowList>
 				{catalog === undefined ? <ModelsRow models={models.rows} providerName={info.providerName} /> : null}
 				<ModelsRefreshedRow
-					refresh={
-						manage === undefined
-							? undefined
-							: { run: () => void refreshing.run((ctx) => manage.refreshModels({}, ctx)), pending: refreshing.pending }
-					}
+					refresh={manage === undefined ? undefined : { run: () => refresh(manage.refreshModels), pending: refreshing.pending }}
 					refreshedAt={modelsRefreshedAt}
 				/>
 			</RowList>
 			<Problem problem={problem} />
-			<ErrorLine text={refreshing.error === (current ?? recorded) ? undefined : refreshing.error} />
+			<ErrorLine text={failed === takenOver ? undefined : failed} />
 			{settings === undefined ? null : <Latest change={configure} settings={settings} />}
 			{catalog === undefined ? null : (
 				<>

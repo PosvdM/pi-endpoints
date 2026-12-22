@@ -207,9 +207,10 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 				// 没有可用的密钥时暂停，重新填写后编号变化，立即刷新。
 				if (token === "" || token === lostToken.value) return Number.POSITIVE_INFINITY;
 				if (refreshNow) return 0;
+				// 手动刷新失败时目录可能还没到期，也要重试，否则失败提示会一直留到目录到期。
+				if (failedAt !== 0) return failedAt + RETRY_MS;
 				const catalog = currentCatalog();
-				const due = catalog === undefined ? 0 : catalog.fetchedAt + REFRESH_MS;
-				return failedAt === 0 ? due : Math.max(due, failedAt + RETRY_MS);
+				return catalog === undefined ? 0 : catalog.fetchedAt + REFRESH_MS;
 			};
 			/** 用得到 models.dev 的情况和 pi 扩展的 `needsModelsDev()` 相同：开关打开、可能有新版，或者有模型的参数要靠它补。 */
 			const modelsDevDue = (): number => {
@@ -330,7 +331,7 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					.update({}, ctx)
 					.then(
 						(state) => {
-							modelsDevDueAt = Date.now() + (state === "failed" ? MODELS_DEV_RETRY_MS : REFRESH_MS);
+							modelsDevDueAt = Date.now() + (state === "ready" ? REFRESH_MS : MODELS_DEV_RETRY_MS);
 						},
 						(error: unknown) => {
 							const stopped = ctx.abortSignal?.aborted === true;

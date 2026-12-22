@@ -360,13 +360,13 @@ it("启用旧版后，连续 10 分钟没有请求就更换，期间的请求会
 });
 
 /** 代替全局的 `fetch`：models.dev 的请求交给 `answer`，其余照常发送。返回收到的次数。 */
-function modelsDevFetch(t: TestContext, answer: () => Promise<Response>): () => number {
+function modelsDevFetch(t: TestContext, answer: (signal: AbortSignal) => Promise<Response>): () => number {
 	const real = globalThis.fetch;
 	let count = 0;
 	t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
 		if (!String(input).startsWith("https://models.dev/")) return real(input, init);
 		count++;
-		return answer();
+		return answer(init!.signal!);
 	});
 	return () => count;
 }
@@ -411,6 +411,86 @@ it("models.dev 没有响应时，换地址和换密钥照常立即刷新；下�
 		waiting.reject(new Error("over"));
 		await next.close();
 	}
+});
+
+/** 一直没有响应的 models.dev 请求，只在请求被中止时结束，记下每个请求的信号。 */
+function hanging(): { readonly signals: AbortSignal[]; answer(signal: AbortSignal): Promise<Response> } {
+	const signals: AbortSignal[] = [];
+	return {
+		signals,
+		answer: (signal) => {
+			signals.push(signal);
+			return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+		},
+	};
+}
+
+it("下载 models.dev 时停止服务器，不等下载结束", async (t) => {
+	await world.close();
+	world = await serviceWorld(null, true);
+	const { signals, answer } = hanging();
+	modelsDevFetch(t, answer);
+	const made = await world.make({ address: service.address, key: KEY, latestPerFamily: true });
+	await world.use(made, () => eventually(() => signals.length === 1));
+	const from = performance.now();
+	await world.close();
+	assert.ok(performance.now() - from < 3000, `用了 ${Math.round(performance.now() - from)} 毫秒`);
+	assert.ok(signals[0]!.aborted);
+	world = await serviceWorld();
+});
+
+it("下载 models.dev 时重载插件，不等下载结束，重载后重新下载", async (t) => {
+	await world.close();
+	world = await serviceWorld(null, true);
+	const { signals, answer } = hanging();
+	let respond: (signal: AbortSignal) => Promise<Response> = answer;
+	const downloads = modelsDevFetch(t, (signal) => respond(signal));
+	service.models.push({ id: "gpt-6.2-sol", owned_by: "openai" });
+	const made = await world.make({ address: service.address, key: KEY });
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 3, within("the catalog", context));
+		await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+		await eventually(() => signals.length === 1);
+		respond = async () => Response.json(MODELS_DEV);
+		const from = performance.now();
+		await world.k.reload();
+		await eventually(() => signals[0]!.aborted);
+		assert.ok(performance.now() - from < 3000, `用了 ${Math.round(performance.now() - from)} 毫秒`);
+	});
+	// 中止不算下载失败，不用等 30 分钟。
+	await world.use(made, async (ref) => {
+		const { modelsDevFailed } = await until(ref.settings!, (now) => now.pending.length === 1, within("the newer version", context));
+		assert.equal(modelsDevFailed, false);
+		assert.equal(downloads(), 2);
+	});
+});
+
+it("两个服务共用一次下载，一个结束时另一个照常得到结果", async (t) => {
+	await world.close();
+	world = await serviceWorld(null, true);
+	const waiting = Promise.withResolvers<Response>();
+	const signals: AbortSignal[] = [];
+	const downloads = modelsDevFetch(t, (signal) => {
+		signals.push(signal);
+		return waiting.promise;
+	});
+	service.models.push({ id: "gpt-6.2-sol", owned_by: "openai" });
+	const first = await world.make({ address: service.address, key: KEY });
+	const second = await world.make({ address: service.address, key: KEY });
+	await world.use(second, async (ref) => {
+		await world.use(first, async (other) => {
+			await until(other.catalog!, (now) => now.length === 3, within("the first catalog", context));
+			await other.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+			await eventually(() => downloads() === 1);
+		});
+		await until(ref.catalog!, (now) => now.length === 3, within("the second catalog", context));
+		await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+		await settle();
+		assert.ok(!signals[0]!.aborted);
+		waiting.resolve(Response.json(MODELS_DEV));
+		await until(ref.settings!, (now) => now.pending.length === 1, within("the newer version", context));
+		assert.equal(downloads(), 1);
+	});
 });
 
 it("“每系最新”关闭时，可能有新版才下载 models.dev，之后提示新版", async (t) => {
@@ -487,7 +567,7 @@ it("密钥丢失或损坏时要求重新填写，暂停定时刷新，重新填�
 	});
 });
 
-it("密钥库的临时故障不要求重新填写，之后重试", async (t) => {
+it("密钥库的临时故障不要求重新填写；目录没到期时手动刷新失败，也在 15 分钟后重试", async (t) => {
 	const made = await world.make({ address: service.address, key: KEY });
 	const at = clock(t);
 	await world.use(made, async (ref) => {
@@ -497,8 +577,13 @@ it("密钥库的临时故障不要求重新填写，之后重试", async (t) => 
 		await until(ref.settings!, (now) => now.problem?.message.key === "vaultFailed", within("the failure", context));
 		assert.equal(ref.info.value.status, "signedIn");
 		world.vault.failure = undefined;
-		at(4 * 60 + 16);
+		const before = service.requests.length;
+		at(14);
 		await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: true }, context);
+		await settle();
+		assert.equal(service.requests.length, before, "不到 15 分钟");
+		at(16);
+		await ref.setEnabled!({ model: id("gpt-6.1-sol"), enabled: false }, context);
 		await until(ref.settings!, (now) => now.problem === null, within("the retry", context));
 	});
 });

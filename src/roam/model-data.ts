@@ -1,7 +1,7 @@
 // 解析模型参数要用的两份数据：pi-ai 自带的模型目录和 models.dev。整个服务器共用一份，活到插件卸载。
 
 import { join } from "node:path";
-import { type FacetHost, method, num, obj, oneOf, type PiRoamPrincipal, reportError, type Static } from "@earendil-works/pi-roam/v1";
+import { type FacetHost, method, num, obj, oneOf, type PiRoamPrincipal, reportError, type Static, untilAborted } from "@earendil-works/pi-roam/v1";
 import { BUILT_IN_PROVIDERS } from "@earendil-works/pi-roam/v1/providers";
 import { loadProvider, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { type BuiltinCatalog, type BuiltinModel, setBuiltinCatalogSource, usesBuiltinProvider } from "../builtin.ts";
@@ -35,6 +35,16 @@ export function serveModelData(host: FacetHost<PiRoamPrincipal>): void {
 		const runtime = self.registry(ServerRuntime);
 		const changedAt = self.writable(0);
 		const modelsDev = self.writable<ModelsDevState>("missing");
+		// 停止或重载时中止下载，否则 Roam 要等它结束。重载先停止 `onLive`，再等进行中的调用，最后才中止 `open` 的上下文，
+		// 所以跟随 `onLive`。多个服务共用一次下载，不跟随调用方的上下文。
+		const stop = new AbortController();
+		self.onLive(async (ctx) => {
+			try {
+				await untilAborted(ctx);
+			} finally {
+				stop.abort();
+			}
+		});
 		self.open(
 			async () => {
 				// 缓存目录里的文件可以随时重新下载，不进备份。
@@ -62,8 +72,9 @@ export function serveModelData(host: FacetHost<PiRoamPrincipal>): void {
 			update: async () => {
 				// Roam 用它关闭所有在线目录（如测试），这时也不访问 models.dev。
 				if (runtime.value.modelCatalogOrigin === null) return modelsDevState();
-				const changed = await updateModelsDev();
+				const changed = await updateModelsDev(stop.signal);
 				const state = modelsDevState();
+				if (stop.signal.aborted) return state;
 				modelsDev.set(state);
 				if (changed) changedAt.set(Date.now());
 				return state;

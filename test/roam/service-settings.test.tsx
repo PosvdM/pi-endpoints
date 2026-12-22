@@ -168,6 +168,28 @@ it("记下了原因时只显示一次，恢复后不再显示", async () => {
 	await waitFor(() => assert.equal(screen.queryAllByText(/couldn't be reached/).length, 0));
 });
 
+it("手动刷新的错误被后来的另一种错误替换后，不再出现", async () => {
+	let settings: { value: ServiceSettings; set(next: ServiceSettings): void } | undefined;
+	const { user, screen } = await open(SETTINGS, undefined, "en", (shown) => {
+		settings = shown;
+		shown.set({ ...shown.value, problem: { message: messages.message("refreshNetwork"), details: "", at: 1 as never } });
+		throw refusal("refreshNetwork");
+	});
+	const shown = (text: RegExp) => screen.queryAllByText(text).length;
+	await user.click(await screen.findByText("Refresh models"));
+	await waitFor(() => assert.equal(shown(/couldn't be reached/), 1));
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	settings!.set({ ...settings!.value, problem: { message: messages.message("refreshHttp", 503), details: "", at: 2 as never } });
+	await waitFor(() => assert.equal(shown(/HTTP 503/), 1));
+	assert.equal(shown(/couldn't be reached/), 0);
+	settings!.set({ ...settings!.value, problem: null });
+	await waitFor(() => assert.equal(shown(/HTTP 503/), 0));
+	assert.equal(shown(/couldn't be reached/), 0);
+	// 再次点击后的同一种错误照常显示。
+	await user.click(await screen.findByText("Refresh models"));
+	await waitFor(() => assert.equal(shown(/couldn't be reached/), 1));
+});
+
 it("models.dev 下载失败时，在打开的“每系最新”下说明没有更换的原因", async () => {
 	const failed = () => document.querySelector("[data-endpoints-models-dev]");
 	await open({ ...SETTINGS, latestPerFamily: true, modelsDevFailed: true });
