@@ -1,6 +1,6 @@
 # pi-endpoints
 
-让 [pi](https://pi.dev) 通过你自己的 API 服务使用模型，例如自己部署的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、Magpie，或者基于 new-api / one-api 的中转站。
+让 [pi](https://pi.dev) 通过你自己的 API 服务使用模型，例如自己部署的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、Magpie，或者基于 new-api / one-api 的中转站。同一个 npm 包也是 [Pi Roam](https://www.npmjs.com/package/@earendil-works/pi-roam) 的插件，见[在 Pi Roam 里使用](#pi-roam)，其他章节讲的都是 pi。
 
 ![管理页的模型列表：gpt 组展开，显示开关、协议、上下文、最大输出和思考档位](https://raw.githubusercontent.com/PosvdM/pi-endpoints/main/docs/images/models.png)
 
@@ -186,6 +186,56 @@ models.dev 的数据保存在 `endpoints-modelsdev.json`。只有在未停用、
 - 在管理页刷新目录或添加服务时，接着检查 models.dev，最多等 60 秒。models.dev 下载失败不影响目录刷新，30 分钟后再试。
 - 用 `pi -p` 这类非交互方式运行时不下载，只用本地文件。
 
+<a id="pi-roam"></a>
+
+## 在 Pi Roam 里使用
+
+在 Pi Roam 里，每个 API 服务是一个模型提供商。Roam 插件不需要安装 pi，也不读取 pi 的配置文件，服务和密钥要在 Roam 里另外添加。
+
+### 安装
+
+需要 Pi Roam 1.10 或更高版本。
+
+在 macOS 和 Linux 上：
+
+```bash
+pi-roam plugin install npm:pi-endpoints
+```
+
+Windows 版 Pi Roam 没有附带 npm，不能安装 `npm:` 来源，要手动把包解压到插件目录。在 PowerShell 里运行：
+
+```powershell
+$version = (Invoke-RestMethod https://registry.npmjs.org/pi-endpoints/latest).version
+$folder = "$HOME\.config\pi\plugins\pi-endpoints"
+$archive = "$env:TEMP\pi-endpoints.tgz"
+Invoke-WebRequest "https://registry.npmjs.org/pi-endpoints/-/pi-endpoints-$version.tgz" -OutFile $archive
+if (Test-Path $folder) { Remove-Item $folder -Recurse }
+New-Item -ItemType Directory $folder | Out-Null
+tar -xzf $archive -C $folder --strip-components=1
+pi-roam apply
+```
+
+不需要在解压出的文件夹里运行 `npm install`。更新时重新运行这段命令，服务、密钥和模型设置都保存在 Roam 里，不受影响。Roam 没有运行时，跳过最后一行，下次启动时会加载插件。
+
+### 添加服务
+
+1. 在“全局”或某个工作区的设置里点“在此新建”，选择“API 服务（pi-endpoints）”。放在“全局”时，所有项目和会话都能使用。
+2. 填写服务地址和 API 密钥，点“继续”，再点“创建”。
+3. 打开这个服务的设置，启用要用的模型。只有启用的模型出现在模型选择器里。
+
+协议、上下文、最大输出、图片输入、思考档位、价格和 compat 的取值规则与 pi 相同，见[参数来源](#参数来源)，只是没有手动设置这一层。上下文超过 200000 的 Claude 模型同样会带上 1M 上下文的 beta。
+
+### 主要行为
+
+- **密钥**：保存在 Roam 的密钥库里，页面不显示。更换地址时必须填写新地址的密钥，旧密钥不会发到新地址。
+- **请求范围**：带密钥的请求只发到你填写的地址下。服务要求跳转到其他地址时，请求会失败，并提示对方的地址。
+- **刷新目录**：服务正在被页面或会话使用时，每 4 小时刷新一次，也可以在设置里点“刷新模型”。刷新失败时继续使用上次的目录，设置里显示原因，15 分钟后再试。
+- **每个系列只保留最新版**：新建时默认打开，规则与[自动换用新版本](#自动换用新版本)相同。自动更换会等到这个服务连续 10 分钟没有请求，免得打断正在运行的任务；在设置里点“立即更换”可以马上更换。
+- **正在使用旧模型的会话**：模型被换掉或停用后，Roam 立即拒绝用它发送的请求，输入框上方会提示重新选择模型。会话默认设置里指定了旧模型时，也要手动改成新的。需要长期固定使用某个版本时，请关闭“每个系列只保留最新版”。
+- **models.dev**：和 pi 一样，需要时从 models.dev 下载模型参数，请求里不带密钥。从没下载成功过时，不会自动更换模型。
+
+Roam 插件不支持手动修改模型参数、自定义请求头、图像模型和 Persistent 模式，也不能从 pi 导入配置。
+
 ## 限制
 
 - 服务名不能和 pi 自带的服务商同名（如 `openai`、`anthropic`），否则会替换掉 pi 自带的模型。
@@ -195,13 +245,14 @@ models.dev 的数据保存在 `endpoints-modelsdev.json`。只有在未停用、
 
 ## 开发
 
-需要 Node.js 22.19 或更高版本（和 pi 相同）。
+需要 Node.js 22.19 或更高版本（和 pi 相同）。Roam 插件的测试需要 Node.js 26.15.1 或更高版本。
 
 ```bash
 npm install
-npm run check   # 类型检查
-npm test        # 单元测试
-pi -e .         # 在 pi 里加载当前目录试用
+npm run check      # 类型检查
+npm test           # pi 部分的单元测试
+npm run test:roam  # Roam 插件的测试
+pi -e .            # 在 pi 里加载当前目录试用
 ```
 
 架构、数据格式和设计约束见 [技术文档](https://github.com/PosvdM/pi-endpoints/blob/main/docs/architecture.md)。

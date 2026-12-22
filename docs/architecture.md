@@ -2,21 +2,27 @@
 
 本文写给修改 pi-endpoints 代码的人。使用方法见 [README](../README.md)。
 
+同一个 npm 包包含两个入口：pi 扩展 `src/index.ts` 和 Pi Roam 插件 `src/roam/`。没有特别说明时，各节讲的是 pi 扩展，Roam 插件见 [Pi Roam 插件](#pi-roam-插件)。
+
 ## 模块
 
 | 文件 | 职责 |
 |---|---|
 | `src/index.ts` | 插件入口。加载时用配置和缓存注册服务商，再注册 `/endpoints` 与 `/persistent` 命令及会话事件，不访问网络；把会话的 `ctx` 交给 `src/notify.ts`，供“每系最新”换掉模型和新版提醒时在界面上提示。 |
 | `src/notify.ts` | 判断会话能不能显示提示（含 pi-web-ui 的 headless 界面），记下进程内能显示提示的会话；替插件实例提示时先用它自己的会话，再用同一个 ModelRuntime 上能显示的会话。 |
-| `src/config.ts` | 配置、密钥、目录缓存、models.dev 和插件状态五个文件的路径和读写，配置、密钥、缓存和状态文件的类型；决定交给 pi 的 `apiKey` 写法。 |
+| `src/config.ts` | 配置、密钥、目录缓存、models.dev 和插件状态五个文件的路径和读写，密钥、缓存和状态文件的类型；决定交给 pi 的 `apiKey` 写法。 |
+| `src/service.ts` | 服务配置的类型和纯函数：规范化地址、按协议拼接地址、检查用户填写的地址。不读文件，也不依赖 pi。 |
+| `src/json-file.ts` | 读写 JSON 文件，写入时先写临时文件再改名。 |
+| `src/host-pi.ts` | 把 pi 自带的模型目录和 pi 配置目录里的 models.dev 文件接到共用逻辑上，由 `src/endpoints.ts` 导入。见[共用代码](#共用代码)。 |
 | `src/catalog.ts` | 请求和解析服务端模型目录。 |
-| `src/builtin.ts` | 在 pi 自带的模型目录里按名字查模型，判断模型原厂。 |
-| `src/modelsdev.ts` | 下载 models.dev 目录、保存本地文件、映射成 pi 的参数，按名字查模型；判断本进程有没有 models.dev 数据。 |
+| `src/builtin.ts` | 在 pi 自带的模型目录里按名字查模型，判断模型原厂。目录由 `setBuiltinCatalogSource()` 注入。 |
+| `src/modelsdev.ts` | 下载 models.dev 目录、保存本地文件、映射成 pi 的参数，按名字查模型；判断本进程有没有 models.dev 数据。文件的读写由 `setModelsDevStorage()` 注入。 |
 | `src/resolve.ts` | 把目录、pi 自带目录、models.dev 和手动设置合并成 pi 的模型配置，记录每个值的来源；选择协议；生成 `thinkingLevelMap`；合并 compat。 |
 | `src/betas.ts` | 决定 Anthropic 协议的模型要追加哪些 beta，并在请求体上追加。 |
 | `src/images.ts` | 图像模型的请求实现 `generateImages()`：组装 `/v1/images/generations` 的请求，把响应转成 pi 的 `AssistantImages`。见[图像模型](#图像模型)。 |
 | `src/defaults.ts` | 用 pi 的 `SettingsManager` 读写 pi 的默认模型，把默认模型和 Ctrl+P 列表里的旧模型换成新模型；这些读改写在进程内排队执行。 |
 | `src/family.ts` | “每系最新”的纯函数：从模型 id 认出系列和版本，算出要启用的新版和要停用的旧版。 |
+| `src/latest.ts` | 按目录和模型类型选出候选，调用 `pickLatest()` 算出一个服务的替换。 |
 | `src/endpoints.ts` | `Endpoints` 类，持有全部状态，负责注册和注销服务商、刷新目录、执行“每系最新”和新版提醒、判断是否需要 models.dev、修改配置；注册模型时按宿主能力决定是否为符合条件的 Astra 补充原生 `persistent` 映射。 |
 | `src/commands.ts` | `/endpoints` 命令：启动管理页并打开浏览器，有待处理的新版时在网址里带上服务名。`browserCommand()` 给出打开浏览器的命令，网址整个作为一个参数：Windows 上用 `rundll32 url.dll,FileProtocolHandler`，不经过 `cmd /c start`，否则 cmd 把网址里的 `&` 当成命令分隔符。 |
 | `src/persistent.ts` | Astra Persistent 模式：模型支持条件判断、宿主原生 `persistent` 档位探测、`/persistent` 命令与原生思考档位协同、单轮 24 小时时间预算与 12 小时刷新（`PersistentTurnTracker`），以及 `before_provider_request` 请求体改造与状态隔离。见[Persistent 模式](#persistent-模式)。 |
@@ -107,7 +113,7 @@ pi 的 Anthropic 实现按模型能力和请求内容生成 beta 列表（如 `m
 ```
 
 - `baseUrl` 是服务根地址。保存时去掉末尾的 `/` 和 `/v1`。
-- `overrides` 的字段见 `src/config.ts` 的 `ModelOverride`，保存前由 `validateOverride()` 校验。`thinkingLevels` 是 pi 的档位名列表，空数组表示不支持调节思考；列表里的 `off` 和 `none` 都表示可以关闭思考，转换时统一写成 `none`。也可以直接写 `thinkingLevelMap`，它优先于 `thinkingLevels`。
+- `overrides` 的字段见 `src/service.ts` 的 `ModelOverride`，保存前由 `validateOverride()` 校验。`thinkingLevels` 是 pi 的档位名列表，空数组表示不支持调节思考；列表里的 `off` 和 `none` 都表示可以关闭思考，转换时统一写成 `none`。也可以直接写 `thinkingLevelMap`，它优先于 `thinkingLevels`。
 - `disabled: true` 表示停用整个服务，不注册到 pi，其余字段照常保存。服务启用时不写这个字段。编辑服务设置时沿用原值，只有 `setServiceDisabled()` 修改它。
 - `latestPerFamily: true` 表示开启[每系最新](#每系最新)。没开启时不写这个字段。新建服务时按 `saveService` 收到的值保存（不传时关闭）；编辑服务设置时沿用原值，之后只有 `setLatestPerFamily()` 修改它。
 - `images` 是已添加的[图像模型](#图像模型) ID，和 `enabled` 分开。没有时不写这个字段，删到一个不剩时去掉。只有 `setImageModel()` 修改它，编辑服务设置和改名时沿用原值。`normalizeService()` 原样保留这个字段交给校验，所以内存里可能是手工写坏的值：读取一律经过 `imageIds()`（只取字符串项）；写坏时 `setImageModel()` 拒绝修改，`imageModels()` 不生成图像模型，`refreshModels` 也就不会把坏的 ID 发布给 pi。
@@ -222,7 +228,7 @@ compat 不从 models.dev 取。
 
 ### 在 pi 自带目录里查找
 
-用 `@earendil-works/pi-ai/providers/all` 的 `getBuiltinModels()`。它是同步函数，插件加载时就能调用；`ctx.modelRegistry` 只在命令和事件里才有，赶不上启动时注册。代价是拿不到 pi 从 pi.dev 下载的较新目录。
+`src/host-pi.ts` 用 `@earendil-works/pi-ai/providers/all` 的 `getBuiltinModels()` 提供目录。它是同步函数，插件加载时就能调用；`ctx.modelRegistry` 只在命令和事件里才有，赶不上启动时注册。代价是拿不到 pi 从 pi.dev 下载的较新目录。
 
 `candidateIds()` 依次给出要查的 id：原样；去掉最后一个 `/` 之前的前缀；再反复去掉档位后缀（`-high` 等）、日期后缀（`-20250929` 等）和变体后缀（`-reversed`、`-thinking`、`-preview`、`-latest`）。
 
@@ -302,7 +308,7 @@ compat 只从原厂在 pi 自带目录里的同名条目抄，不从服务端目
 
 ### 规则
 
-`pickLatest(enabled, candidates, catalog)` 是纯函数。`catalog` 是目录里的全部 id；`candidates` 是其中可以被选为新版的模型，由 `planLatest()` 去掉隐藏模型（`ResolvedModel.hidden`）和 models.dev 标为非对话的模型（`isChatModel()`）。对至少有一个已启用成员的每个系列：
+`pickLatest(enabled, candidates, catalog)` 是纯函数。`catalog` 是目录里的全部 id；`candidates` 是其中可以被选为新版的模型，由 `latestFor()` 去掉隐藏模型（`ResolvedModel.hidden`）和 models.dev 标为非对话的模型（`isChatModel()`）。对至少有一个已启用成员的每个系列：
 
 1. 候选里没有这个系列的成员时不动。
 2. 取候选里版本最高的成员；其中带日期的只留日期最新的，不带日期的都留下。这些是最新版。
@@ -506,7 +512,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 
 ## 依赖和导入
 
-- `@earendil-works/pi-ai`、`@earendil-works/pi-coding-agent` 由 pi 提供，放在 `peerDependencies: "*"`。`devDependencies` 里的同名包只用于类型检查和测试。
+- `@earendil-works/pi-ai`、`@earendil-works/pi-coding-agent` 由 pi 提供，`@earendil-works/pi-roam` 由 Roam 提供，都放在 `peerDependencies`，并在 `peerDependenciesMeta` 里标为可选：npm 默认会安装必需的 peer，不标的话，在 pi 里安装会带上整个 Roam，反过来也一样。`devDependencies` 里的同名包只用于类型检查和测试。
 - 管理页用的 `preact` 和 `htm` 放在 `dependencies`，pi 安装 npm 或 git 插件时会一起安装。插件代码不导入它们，只由 `server.ts` 的 `VENDOR` 用 `createRequire()` 找到文件，原样提供给浏览器：`preact` 和 `preact/hooks` 按包的导出解析到 ESM 文件；`htm` 的 `require` 条件指向 UMD 文件，浏览器不能当模块导入，所以取同目录下的 `htm.module.js`。preact 11 只发布 ESM。`preact/hooks` 的文件里写的是裸模块名 `preact`，由页面的 import map 解析。升级这两个包后，确认这些文件路径仍然存在。
 - `happy-dom` 只用于前端的 DOM 测试。
 - pi 加载插件时把这些包名映射到宿主自己的副本。映射只覆盖包根和 `@earendil-works/pi-ai` 的 `compat`、`providers/all`、`oauth` 子路径，导入其他子路径会绕过映射。
@@ -556,9 +562,103 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 
 所有运行期状态（`commandTarget`、`previousThinkingLevel`、`PersistentTurnTracker`）保存在 `registerPersistent()` 的闭包中，每个插件实例（单个会话）相互独立。`session_start`（含 `startup`、`reload`、`new`、`resume`、`fork`）、`session_shutdown` 与 `model_select` 均清理会话内状态与状态栏，并在思考档位仍为 `persistent` 时恢复为合法常规档位，不沿用历史记录中的 `persistent`，也不在切换模型时串档。默认关闭时，`before_agent_start`、`before_provider_request`、`model_select`、`session_start` 等高频钩子直接短路返回，不解析模型目录；仅在激活或执行命令校验时通过 `Endpoints.model()` 解析当前单个模型。压缩、分支摘要和错误报告摘要不经过 `before_provider_request` 且使用 `thinkingLevelMap.persistent` 的安全常规回退值，管理页 `testModel()` 使用不含 `persistent` 映射的 `toProviderModel()`，均不受 Persistent 模式污染。
 
+## Pi Roam 插件
+
+`src/roam/` 是 Pi Roam 的原生插件，插件名 `posvdm.endpoints`。它提供一种模型提供商 `posvdm.endpoints.service`，实现 Roam 的 `ModelProvider` 接口。每个服务是一个 thing，保存在 Roam 的数据库里，和 pi 的配置文件无关。
+
+### 布局
+
+`package.json` 的 `chord.plugins` 指向 `src/roam`，Roam 据此在包里找到插件，按文件名加载各端的入口：
+
+| 文件 | 职责 |
+|---|---|
+| `plugin.json` | Roam 的清单。`version` 要和 `package.json` 一致，由 `test/package.test.ts` 检查。 |
+| `plugin.ts`、`contract.ts`、`messages.ts` | 插件名、`ServiceKind` 的契约、中英文文字。各端都会导入，只放数据声明。 |
+| `server.ts` | 服务端入口：`ServiceKind` 的实现和新建、填写密钥的流程、模型定义。 |
+| `account.ts` | `ServiceAccount`，一个服务的全部状态：设置、目录、密钥、定时刷新、“每系最新”。 |
+| `model-data.ts` | `ModelData`，给共用逻辑注入 pi-ai 自带目录和 models.dev 文件，整个服务器共用一份。 |
+| `service-models.ts` | 把目录解析成 Roam 要的摘要、设置页的行和模型定义。 |
+| `refresh-problem.ts` | 把刷新失败的原因转成界面文字，去掉服务端原文里的密钥。 |
+| `request-guard.ts` | 限制请求范围的 `guardedFetch()`，以及去掉密钥的 `redactKey()`。服务端和会话进程都用。 |
+| `worker.ts`、`service-provider.ts` | 会话进程的入口和请求代码：按协议调用 pi-ai，追加 beta。 |
+| `web.tsx`、`service-make.tsx`、`service-settings.tsx`、`model-list.tsx` | 页面入口、新建表单、状态行和设置页、模型列表。 |
+
+手动安装时文件夹里没有 `node_modules`。Roam 打包插件时，只有被导入的 npm 包才需要存在，所以 `package.json` 里给管理页用的 `preact` 和 `htm` 不影响加载。`src/roam/` 及它引用的文件运行时只能导入 `@earendil-works/pi-roam/v1*`、React、Elanor 和 Node 自带模块，`@earendil-works/pi-ai` 只能用 `import type`。`test/package.test.ts` 检查这一点。
+
+### 共用代码
+
+Roam 插件直接使用 `catalog.ts`、`resolve.ts`、`family.ts`、`latest.ts`、`betas.ts`、`builtin.ts`、`modelsdev.ts`、`service.ts`，以及管理页 `util.js` 里的分组和排序。改这些文件时，两边的测试都要运行。它们不能在运行时导入 pi 的包，需要宿主数据的地方改为注入：
+
+| 数据 | pi 扩展（`host-pi.ts`） | Roam 插件（`model-data.ts`） |
+|---|---|---|
+| pi-ai 自带目录 | `getBuiltinModels()` | 用 `loadProvider()` 逐个加载 `usesBuiltinProvider()` 认可的服务商 |
+| models.dev 文件 | pi 配置目录的 `endpoints-modelsdev.json` | Roam 缓存目录的 `pi-endpoints/modelsdev.json` |
+
+Roam 插件同样使用 models.dev：new-api 类中转站的目录只有模型名，国产模型的参数要靠它补齐；“每系最新”也要靠它排除不能对话的模型。文件放在缓存目录，因为它随时可以重新下载，不需要进 Roam 的备份。Roam 关闭在线目录（`modelCatalogOrigin` 为 `null`，如测试服务器）时不下载。
+
+### 存储
+
+`ServiceKind` 有三个 thing value，随 thing 一起删除：
+
+- `settings`：地址、密钥编号、启用的模型、“每系最新”开关和最近一次替换。
+- `catalog`：上次成功读取的目录，和 `catalog.ts` 的 `Catalog` 同结构。`baseUrl` 和当前地址不同时当作没有目录。
+- `prompt-cache`：接口要求的提示词缓存设置。
+
+密钥只存在 Roam 的 Secrets 里。地址和未启用的模型在 `settings`、`catalog` 两个成员里，只给有“配置”权限的人；接口规定的 `info` 对所有人可见，所以不含地址。
+
+### 地址和密钥
+
+一个密钥只能发给填写它时对应的地址：
+
+- 地址和密钥编号在同一条记录里，一起读、一起写。`setAddress()` 必须同时交出新密钥。
+- `startSignIn()` 把地址作为 `target` 交给登录流程，流程把它和密钥一起交回，保存前核对。填写期间别人换了地址时，这个密钥不会保存。
+- `authorize()` 把根地址放在 `auth.baseUrl` 里，和密钥一起返回，pi-ai 会用它覆盖模型定义里的地址。会话进程里的定义可能是换地址之前的，所以 `service-provider.ts` 只用随密钥来的根地址，再用 `baseUrlFor()` 按协议拼接。
+- 目录请求和模型请求都经过 `guardedFetch()`：只放行根地址下的 URL，不跟随跳转。`fetch` 跟随跨来源跳转时只去掉 `Authorization`，`x-api-key` 和 `x-goog-api-key` 会原样发给对方。目录里返回的地址一律不用。
+
+接口的 `authorize()` 不知道请求的是哪个模型：Roam 只对自带的提供商按模型核对定义版本。
+
+错误信息会留在会话记录里，而 Roam 只替自带的提供商清理其中的密钥，所以 `service-provider.ts` 自己清理 `errorMessage` 和 `diagnostics`。
+
+### 刷新和每系最新
+
+- `ServiceAccount` 只在有页面或会话持有这个服务时存在，定时刷新也只在这时运行。目录满 4 小时（`REFRESH_MS`）后刷新，失败后 15 分钟（`RETRY_MS`）再试，地址或密钥变化后立即刷新。手动和定时刷新排队执行。
+- 刷新期间地址或密钥变了，请求中止，结果作废。
+- 刷新成功后先保存目录，再由定时检查更新 models.dev、执行“每系最新”，所以手动刷新不用等 models.dev。
+- 会话进程只在模型列表或 `modelsRefreshedAt` 变化时重新读取模型定义。models.dev 变化可能只影响列表里没有的字段（如最大输出），所以 `modelsRefreshedAt` 取目录刷新时间和 models.dev 变化时间中较晚的一个。
+
+Roam 里模型从列表中消失后，会话进程立即丢弃它的定义，正在运行的任务的下一次请求会以 “is not available” 失败，不会自动换成别的模型。Roam 没有给插件提供修改会话所选模型的接口。处理办法：
+
+- 自动更换前，服务要连续 10 分钟（`QUIET_MS`）没有请求，以最近一次 `authorize()` 的时间为准。单次工具调用超过 10 分钟的任务仍可能被打断。
+- 用户打开开关或点“立即更换”时不等待。
+- 设置页显示等待中的替换和最近一次替换。会话里的提示由 Roam 显示。
+
+### 和 pi 扩展的差别
+
+没有手动参数、自定义请求头、密钥环境变量、图像模型、Persistent 模式和从 pi 导入配置。`resolveService()` 收到的 `overrides` 总是空的。
+
+### 类型检查和测试
+
+`npm run check` 对两部分分别运行 `tsc`：Roam 部分用 `tsconfig.roam.json`，继承 Roam 的编译选项。`npm run test:roam` 用 Roam 的测试工具和 `node:test` 运行 `test/roam/`，需要 Node.js 26.15.1 或更高版本：
+
+- `server.test.ts`：目录、启用和停用、刷新失败、定时刷新、更换密钥和地址、“每系最新”、模型定义和权限。环境由 `service-world.ts` 搭建：真实的 things、登录和提供商插件，内存里的密钥库，`fake-service.ts` 的本地假服务。
+- `provider-kit.test.ts`：Roam 官方的 `modelProviderCases()`。
+- `service-provider.test.ts`：四个协议实际发出的请求、beta、跳转，以及错误信息里的密钥。
+- `request-guard.test.ts`：地址规范化、请求范围和去掉密钥。
+- `service-settings.test.tsx`：设置页的列表、搜索、开关、提示和中文界面。
+
+`test/roam/junctions.mjs` 在 Windows 上把目录符号链接换成目录联接，没有开启开发者模式时，Roam 的测试工具才能运行。`pi-roam plugin check` 也要建符号链接，可以同样加载它：
+
+```bash
+node --import ./test/roam/junctions.mjs node_modules/@earendil-works/pi-roam/dist/pi-roam.js plugin check .
+```
+
+它会给出两条警告：没有导出 `contract.ts`（不打算让其他插件引用），以及根目录的 `tsconfig.json` 没有继承 Roam 的选项（那一份用于 pi 扩展）。
+
+实机验证用 `npm pack` 的产物，不要用工作目录：把包解压到 `<目录>/plugins/pi-endpoints`，再运行 `pi-roam start --dir <目录> --port <端口>`。`--dir` 不隔离会话的临时文件夹，它们仍在系统的用户数据目录里（Windows 上是 `%LOCALAPPDATA%\Pi`）。
+
 ## 测试
 
-`npm test` 运行 `test/` 下的单元测试：
+`npm test` 运行 `test/` 下 pi 部分的单元测试，`vitest.config.ts` 排除了 `test/roam/`，Roam 插件的测试见[类型检查和测试](#类型检查和测试)：
 
 - `catalog.test.ts`：目录解析、合并和请求顺序，用 `vi.stubGlobal("fetch")` 模拟服务端。
 - `modelsdev.test.ts`：models.dev 的字段映射、裁剪、服务商名单和匹配顺序；下载时机，包括 24 小时检查间隔、失败后 30 分钟、304、超时、同时只发一个请求、重新读取别的 pi 写入的文件和损坏的文件。用 `vi.stubGlobal("fetch")` 模拟 models.dev，用 `Date.now` 的替身控制时间。
@@ -571,6 +671,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - `web-ui.test.ts`：管理页前端的 DOM 测试，在 happy-dom 里用 `startApp()` 启动页面，假的 `fetch` 按接口约定返回状态和 `X-Endpoints-Seq`。覆盖左栏的分组、默认选中的服务、`service` 网址参数和“有新版”角标；后台刷新时表单、密钥框和焦点保留，详情面板的生效参数跟着刷新；修改操作排队，先发后到的旧状态被丢弃、长时间刷新带回的新状态被采用，测试消息的结果只显示在发出时的模型上；冻结的显示；新版横幅的两个按钮、横幅的提交状态按服务区分、工具栏开关的位置和失败时拨回；刷新等此前排队的修改操作、同一服务的修改失败时取消刷新（取消时恢复被别的修改清掉的原错误，顶部已有更新的错误时保留更新的）、刷新请求里的 `latestPerFamily`（自动刷新没动过开关时不带；手动刷新在各来源之一为关时按关，包括写入失败后还没成功写入、复选框实际没勾选、按着指针时用键盘关掉开关后写入失败或复选框已卸载，以及按住“刷新目录”期间关闭失败、松开后的点击先于重画）、同一开关连续切换；按着指针时只推迟重画：成功回调和导航读最新状态、初始状态按编号采用、按 `pointerId` 跟踪和各种放行条件（含超时放行后换一个指针点击时松开即放行）、错误编号在响应到达时分配，以及同一次按下期间到达多个响应的组合时序；改名后的密钥草稿；服务表单和密钥草稿的保留范围、保存后按服务端的值重填，冻结范围在切换标签页时保留、离开服务时重置；添加服务时“每个系列只保留最新版”默认勾选并随请求发送；“图像模型”页的标签和数量、列表、添加和删除（添加失败时保留输入、切换标签页时保留、换服务后不带过去）；详情面板的 `aria-disabled` 星标和开关、Esc（含 `keyCode` 229）和未保存修改的确认、数字解析、提示区只显示最新内容、测试档位按最新 `levels` 校验、取消默认模型时的核对；以及 `parseCount()`、`versionOf()`、`prefixOf()`。界面上需要保留的其他行为列在 `test/web-ui-checklist.md`。
 - `index.test.ts`：插件入口的 `notify` 在没有界面时返回假、提示不记录，有界面时用 `warning` 提示并记录；pi-web-ui 的 headless 界面不提示也不记录；同一客户端里后加载的后台会话接管刷新时，提示显示在同一客户端的界面上（后台会话结束后也是），界面结束后不提示也不记录；两个独立客户端时后台会话不把提示投给别的客户端，插件实例自己能显示时用自己的会话；读不到 ModelRuntime 时退回到最近一个能显示的会话，没收到过 `session_start` 的实例不提示；注册时和本实例自己的会话显示了提示时都清扫整组失效的上下文；访问时抛错的失效上下文按没有界面处理；会话结束后不再用旧的界面；`/endpoints` 网址在有待处理的新版时带上第一个这样的服务名；打开浏览器的命令把带 `&` 的网址整个作为一个参数，Windows 上不经过 cmd。
 - `persistent.test.ts`：Astra 模型 ID 与支持条件正反向校验（路径前缀、版本 >= 6.3、旧版与非 Astra、协议、启用状态、目录来源 `baseUrl`、覆盖与运行期调用地址、目录 `persistent` 原值、手动禁用）；宿主未支持与支持原生 `persistent` 时的模型注册与 `refreshModels()`，确认原生映射使用安全常规回退值且不改 `PI_LEVELS`、普通 `max` 和管理页视图；单轮 24 小时时间预算、工具循环不重置、12 小时刷新边界、长休眠与时钟回拨；`applyPersistentPayload()` 稳定前缀保留、带 `configuration_update` 时保留顶层与历史更新、仅替换末尾当前项与模型/协议防误改；`/persistent` 命令（`on`、`off`、`status`、无参数、`help`、非法参数、补全）与原生档位协同（恢复原档或最高合法档位、手动切离即停）；切另一 Astra 模型、切会话、`session_start`（含 `reload`/`resume`/`fork`）、`session_shutdown`、停用模型清理、多会话隔离与默认关闭时零重解析。
+- `package.test.ts`：`plugin.json` 和 `package.json` 的版本一致、两边的入口、可选的 peer，以及 Roam 部分不在运行时导入 npm 包和 pi 的配置代码。
 
 `test/helpers.ts` 提供临时的 pi 配置目录和只记录注册调用的假 `ExtensionAPI`。models.dev 的数据和下载状态（失败时间、错误原因）是模块级的，同一个测试文件里的用例共用，所以会用到它的测试文件在 `beforeEach` 里调用 `setModelsDevForTest(undefined)` 清空。
 
@@ -587,9 +688,9 @@ pi -e . --no-session -p --model cpa/gpt-6.1-sol:high "Reply with exactly: OK"
 
 npm 包由 GitHub Actions 通过 npm 的 Trusted Publishing（OIDC）发布，不使用 npm 令牌：
 
-1. 用 `npm version <版本> --no-git-tag-version` 改 `package.json` 和 `package-lock.json` 里的版本号，提交并推送到 main。
+1. 用 `npm version <版本> --no-git-tag-version` 改 `package.json` 和 `package-lock.json` 里的版本号，把 `src/roam/plugin.json` 的 `version` 改成相同的值，提交并推送到 main。
 2. 在这个提交上创建 GitHub Release，标签写成 `v<版本>`，如 `v0.2.1`。
-3. Release 发布后触发 `.github/workflows/publish.yml`：运行类型检查和单元测试，确认标签和 `package.json` 的版本一致，然后 `npm publish`。npm 根据 `package.json` 里的版本号发布，不看标签，所以两者不一致时工作流直接失败。
+3. Release 发布后触发 `.github/workflows/publish.yml`：运行类型检查、单元测试和 Roam 插件的测试，确认标签和 `package.json` 的版本一致，然后 `npm publish`。npm 根据 `package.json` 里的版本号发布，不看标签，所以两者不一致时工作流直接失败。
 
 npm 上 pi-endpoints 的 Trusted Publisher 配置为 GitHub Actions、`PosvdM/pi-endpoints`、工作流文件 `publish.yml`、不指定环境、允许 `npm publish`。改工作流文件名后要在 npm 上删掉旧配置并重建。仓库和包都是公开的，所以 npm 会自动为每次发布生成 provenance。
 
