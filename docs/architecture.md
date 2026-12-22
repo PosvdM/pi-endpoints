@@ -638,14 +638,14 @@ Roam 插件同样使用 models.dev：new-api 类中转站的目录只有模型�
 
 | 工作 | 什么时候到期 |
 |---|---|
-| 刷新目录 | 目录满 4 小时（`REFRESH_MS`）；上次失败后 15 分钟（`RETRY_MS`）；地址或密钥变化后立即。没有可用的密钥时不到期。 |
+| 刷新目录 | 目录满 4 小时（`REFRESH_MS`）；上次刷新失败时改为失败后 15 分钟（`RETRY_MS`），手动刷新失败时也一样；地址或密钥变化后立即。没有可用的密钥时不到期。 |
 | 更新 models.dev | 开关打开、`mayHaveLatest()` 认为可能有新版，或者有模型的参数要靠它补时，条件和 pi 扩展的 `needsModelsDev()` 相同。下载失败后约 30 分钟再试。 |
 | 更换模型 | 开关打开并且有可做的替换时，从最近一次 `authorize()` 或启用模型起满 10 分钟（`QUIET_MS`）。 |
 
 设置、目录、密钥或 models.dev 的状态变化后，调用 `plan()` 重新计算。增加新的触发条件时改到期时间的计算，不要在触发变化的地方记下“接下来要做什么”，否则容易漏掉某个入口。
 
 - 手动和定时刷新排队执行。刷新期间地址或密钥变了，请求中止，结果作废。
-- 更新 models.dev 在后台进行，不占用定时检查：连不上时要等 60 秒，期间换地址、换密钥和刷新目录都不能等它。
+- 更新 models.dev 在后台进行，不占用定时检查：连不上时要等 60 秒，期间换地址、换密钥和刷新目录都不能等它。多个服务共用一次下载，某个服务结束时不中止；停止或重载插件时由 `ModelData` 中止，否则 Roam 要等它结束。中止不算下载失败。
 - 没有 models.dev 数据，最近一次下载也失败时，`settings.modelsDevFailed` 为真，设置页在打开的开关下说明没有更换的原因。已有旧数据时照常使用。
 - 会话进程只在模型列表或 `modelsRefreshedAt` 变化时重新读取模型定义。models.dev 变化可能只影响列表里没有的字段（如最大输出），所以 `modelsRefreshedAt` 取目录刷新时间和 models.dev 变化时间中较晚的一个。
 
@@ -659,7 +659,7 @@ Roam 里模型从列表中消失后，会话进程立即丢弃它的定义，正
 
 Roam 根据模型定义里的 `promptCache`（短缓存和长缓存的秒数）显示缓存设置（`PromptCacheSettings`）并决定何时保温，没有这个字段时两者都不起作用。`definitionOf()` 只给走 Anthropic 协议的 Claude 加上它：先取 pi-ai 自带目录的值，自带目录没有收录的模型用 `ANTHROPIC_PROMPT_CACHE`，即 Anthropic API 的 5 分钟和 1 小时。自带目录里 anthropic 的全部模型都是这两个值；Roam 1.10.0 的目录里没有 `claude-opus-5-6`，要靠后备值才能选长缓存。
 
-选择的时长由 Roam 放进每个请求的 `cacheRetention`，请求体由 pi-ai 生成，Claude 的长缓存是 `cache_control` 里的 `"ttl": "1h"`。设置属于整个服务，其他协议的模型也会收到 `cacheRetention`，pi-ai 按各自的 compat 决定发什么，如 OpenAI Responses 的 `prompt_cache_retention`。pi 扩展注册的模型不带 `promptCache`。
+选择的时长由 Roam 放进每个请求的 `cacheRetention`，请求体由 pi-ai 生成，Claude 的长缓存是 `cache_control` 里的 `"ttl": "1h"`。设置属于整个服务，其他协议的模型也会收到 `cacheRetention`，pi-ai 按协议和 compat 决定发什么：compat 里有 `supportsExplicitPromptCacheMode` 的 GPT-6.x 发 `prompt_cache_options`（`"ttl": "30m"`）；背后是 Codex 的 GPT 和走 `openai-completions` 的模型发 `prompt_cache_retention`（`"24h"`）；走 Anthropic 协议的其他模型和 Claude 一样带 `"ttl": "1h"`。pi 扩展注册的模型不带 `promptCache`。
 
 ### 和 pi 扩展的差别
 
@@ -686,6 +686,8 @@ node --import ./test/roam/junctions.mjs node_modules/@earendil-works/pi-roam/dis
 实机验证用 `npm pack` 的产物，不要用工作目录：把包解压到 `<目录>/plugins/pi-endpoints`，再运行 `pi-roam start --dir <目录> --port <端口>`。`--dir` 不隔离会话的临时文件夹，它们仍在系统的用户数据目录里（Windows 上是 `%LOCALAPPDATA%\Pi`）。
 
 ## 测试
+
+PR 和推送到 main 时，`.github/workflows/check.yml` 在 Linux 和 macOS 上运行类型检查、单元测试和 Roam 插件的测试。
 
 `npm test` 运行 `test/` 下 pi 部分的单元测试，`vitest.config.ts` 排除了 `test/roam/`，Roam 插件的测试见[类型检查和测试](#类型检查和测试)：
 
