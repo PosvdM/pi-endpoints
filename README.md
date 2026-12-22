@@ -211,11 +211,11 @@ $archive = "$env:TEMP\pi-endpoints.tgz"
 Invoke-WebRequest "https://registry.npmjs.org/pi-endpoints/-/pi-endpoints-$version.tgz" -OutFile $archive
 if (Test-Path $folder) { Remove-Item $folder -Recurse }
 New-Item -ItemType Directory $folder | Out-Null
-tar -xzf $archive -C $folder --strip-components=1
+& "$env:SystemRoot\System32\tar.exe" -xzf $archive -C $folder --strip-components=1
 pi-roam apply
 ```
 
-不需要在解压出的文件夹里运行 `npm install`。更新时重新运行这段命令，服务、密钥和模型设置都保存在 Roam 里，不受影响。Roam 没有运行时，跳过最后一行，下次启动时会加载插件。
+命令里写系统自带 `tar.exe` 的全路径，是因为 Git 附带的 `tar` 会把 `C:` 当成远程主机，解压失败。不需要在解压出的文件夹里运行 `npm install`。更新时重新运行这段命令，服务、密钥和模型设置都保存在 Roam 里，不受影响。Roam 没有运行时，跳过最后一行，下次启动时会加载插件。
 
 ### 添加服务
 
