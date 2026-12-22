@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "posvdm.endpoints",
+	"version": "0.7.0",
+	"title": "pi-endpoints",
+	"description": "Use models through your own API service (CLIProxyAPI, Magpie, new-api relays): its catalog, protocols and limits are read from the service, and you pick which models to enable.",
+	"icon": "cloud",
+	"requires": ["pi.providers", "pi.auth", "pi.secrets"]
+}
