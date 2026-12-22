@@ -15,14 +15,14 @@
 | `src/json-file.ts` | 读写 JSON 文件，写入时先写临时文件再改名。 |
 | `src/host-pi.ts` | 把 pi 自带的模型目录和 pi 配置目录里的 models.dev 文件接到共用逻辑上，由 `src/endpoints.ts` 导入。见[共用代码](#共用代码)。 |
 | `src/catalog.ts` | 请求和解析服务端模型目录。 |
-| `src/builtin.ts` | 在 pi 自带的模型目录里按名字查模型，判断模型原厂。目录由 `setBuiltinCatalogSource()` 注入。 |
+| `src/builtin.ts` | 在 pi 自带的模型目录里按名字查模型，判断模型原厂。目录由 `setBuiltinCatalogSource()` 注入。订阅套餐和转卖商不参与查找：名字含 `token-plan` 或 `coding-plan` 的自动排除，其余列在 `RESELLERS`。 |
 | `src/modelsdev.ts` | 下载 models.dev 目录、保存本地文件、映射成 pi 的参数，按名字查模型；判断本进程有没有 models.dev 数据。文件的读写由 `setModelsDevStorage()` 注入。 |
 | `src/resolve.ts` | 把目录、pi 自带目录、models.dev 和手动设置合并成 pi 的模型配置，记录每个值的来源；选择协议；生成 `thinkingLevelMap`；合并 compat。 |
 | `src/betas.ts` | 决定 Anthropic 协议的模型要追加哪些 beta，并在请求体上追加。 |
 | `src/images.ts` | 图像模型的请求实现 `generateImages()`：组装 `/v1/images/generations` 的请求，把响应转成 pi 的 `AssistantImages`。见[图像模型](#图像模型)。 |
 | `src/defaults.ts` | 用 pi 的 `SettingsManager` 读写 pi 的默认模型，把默认模型和 Ctrl+P 列表里的旧模型换成新模型；这些读改写在进程内排队执行。 |
 | `src/family.ts` | “每系最新”的纯函数：从模型 id 认出系列和版本，算出要启用的新版和要停用的旧版。 |
-| `src/latest.ts` | 按目录和模型类型选出候选，调用 `pickLatest()` 算出一个服务的替换。 |
+| `src/latest.ts` | 按目录和模型类型选出候选，调用 `pickLatest()` 算出一个服务的替换；`mayHaveLatest()` 判断值不值得为此下载 models.dev。 |
 | `src/endpoints.ts` | `Endpoints` 类，持有全部状态，负责注册和注销服务商、刷新目录、执行“每系最新”和新版提醒、判断是否需要 models.dev、修改配置；注册模型时按宿主能力决定是否为符合条件的 Astra 补充原生 `persistent` 映射。 |
 | `src/commands.ts` | `/endpoints` 命令：启动管理页并打开浏览器，有待处理的新版时在网址里带上服务名。`browserCommand()` 给出打开浏览器的命令，网址整个作为一个参数：Windows 上用 `rundll32 url.dll,FileProtocolHandler`，不经过 `cmd /c start`，否则 cmd 把网址里的 `&` 当成命令分隔符。 |
 | `src/persistent.ts` | Astra Persistent 模式：模型支持条件判断、宿主原生 `persistent` 档位探测、`/persistent` 命令与原生思考档位协同、单轮 24 小时时间预算与 12 小时刷新（`PersistentTurnTracker`），以及 `before_provider_request` 请求体改造与状态隔离。见[Persistent 模式](#persistent-模式)。 |
@@ -232,7 +232,7 @@ compat 不从 models.dev 取。
 
 `candidateIds()` 依次给出要查的 id：原样；去掉最后一个 `/` 之前的前缀；再反复去掉档位后缀（`-high` 等）、日期后缀（`-20250929` 等）和变体后缀（`-reversed`、`-thinking`、`-preview`、`-latest`）。
 
-`findBuiltin()` 先在原厂服务商里找，再在其他服务商里找，但跳过 `RESELLERS` 列出的服务商：转卖别家模型的（openrouter、github-copilot 等）和订阅套餐（`qwen-token-plan*`、`kimi-coding` 等），它们的参数和原厂不一定一致。pi 新增这类服务商时要补进名单。
+`findBuiltin()` 先在原厂服务商里找，再在其他服务商里找，但跳过 `isReseller()` 认定的服务商：转卖别家模型的（openrouter、github-copilot 等）和订阅套餐（`qwen-token-plan*`、`kimi-coding` 等），它们的参数和原厂不一定一致。名字含 `token-plan` 或 `coding-plan` 的自动跳过，其余的要列进 `RESELLERS`。Roam 的自带目录增加服务商时，`test/roam/server.test.ts` 会失败，提醒判断它属于哪一类。
 
 去掉前缀以外的后缀才匹配上时，不借用 pi 自带的显示名，否则 `claude-opus-5-5` 和 `claude-opus-5-5-high` 在 `/model` 里会显示成同一个名字。
 
@@ -575,12 +575,12 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 | `plugin.json` | Roam 的清单。`version` 要和 `package.json` 一致，由 `test/package.test.ts` 检查。 |
 | `plugin.ts`、`contract.ts`、`messages.ts` | 插件名、`ServiceKind` 的契约、中英文文字。各端都会导入，只放数据声明。 |
 | `server.ts` | 服务端入口：`ServiceKind` 的实现和新建、填写密钥的流程、模型定义。 |
-| `account.ts` | `ServiceAccount`，一个服务的全部状态：设置、目录、密钥、定时刷新、“每系最新”。 |
+| `account.ts` | `ServiceAccount`，一个服务的全部状态：设置、目录、密钥、定时检查、“每系最新”。 |
 | `model-data.ts` | `ModelData`，给共用逻辑注入 pi-ai 自带目录和 models.dev 文件，整个服务器共用一份。 |
-| `service-models.ts` | 把目录解析成 Roam 要的摘要、设置页的行和模型定义。 |
-| `refresh-problem.ts` | 把刷新失败的原因转成界面文字，去掉服务端原文里的密钥。 |
+| `service-models.ts` | 合并目录里重复的模型，把目录解析成 Roam 要的摘要、设置页的行和模型定义。 |
+| `refresh-problem.ts` | 把刷新失败的原因转成界面文字和详细原因，去掉服务端原文里的密钥。 |
 | `request-guard.ts` | 限制请求范围的 `guardedFetch()`，以及去掉密钥的 `redactKey()`。服务端和会话进程都用。 |
-| `worker.ts`、`service-provider.ts` | 会话进程的入口和请求代码：按协议调用 pi-ai，追加 beta。 |
+| `worker.ts`、`service-provider.ts` | 会话进程的入口和请求代码：按协议调用 pi-ai，追加 beta，去掉回答里的密钥。 |
 | `web.tsx`、`service-make.tsx`、`service-settings.tsx`、`model-list.tsx` | 页面入口、新建表单、状态行和设置页、模型列表。 |
 
 手动安装时文件夹里没有 `node_modules`。Roam 打包插件时，只有被导入的 npm 包才需要存在，所以 `package.json` 里给管理页用的 `preact` 和 `htm` 不影响加载。`src/roam/` 及它引用的文件运行时只能导入 `@earendil-works/pi-roam/v1*`、React、Elanor 和 Node 自带模块，`@earendil-works/pi-ai` 只能用 `import type`。`test/package.test.ts` 检查这一点。
@@ -601,10 +601,10 @@ Roam 插件同样使用 models.dev：new-api 类中转站的目录只有模型�
 `ServiceKind` 有三个 thing value，随 thing 一起删除：
 
 - `settings`：地址、密钥编号、启用的模型、“每系最新”开关和最近一次替换。
-- `catalog`：上次成功读取的目录，和 `catalog.ts` 的 `Catalog` 同结构。`baseUrl` 和当前地址不同时当作没有目录。
-- `prompt-cache`：接口要求的提示词缓存设置。
+- `catalog`：上次成功读取的目录，和 `catalog.ts` 的 `Catalog` 同结构。`baseUrl` 和当前地址不同时当作没有目录。Roam 的模型列表要求每个 id 只出现一次，而聚合多个渠道的中转站可能重复列出，所以保存前由 `uniqueModels()` 合并：保留第一条，缺的字段用后面的补。
+- `prompt-cache`：提示词缓存设置，见[提示词缓存](#提示词缓存)。
 
-密钥只存在 Roam 的 Secrets 里。地址和未启用的模型在 `settings`、`catalog` 两个成员里，只给有“配置”权限的人；接口规定的 `info` 对所有人可见，所以不含地址。
+密钥只存在 Roam 的 Secrets 里。地址和未启用的模型在 `settings`、`catalog` 两个成员里，只给有“配置”权限的人。接口规定的 `info` 对所有人可见，`refreshModels()` 抛出的文字对有“管理”权限的人可见，两者都用刷新失败的 `message`，所以 `message` 不能含地址。跳转的目标、服务端原文和网络错误放在 `details` 里，只出现在 `settings.problem`。服务名默认取地址的主机名，由新建的人决定是否保留。
 
 ### 地址和密钥
 
@@ -617,20 +617,49 @@ Roam 插件同样使用 models.dev：new-api 类中转站的目录只有模型�
 
 接口的 `authorize()` 不知道请求的是哪个模型：Roam 只对自带的提供商按模型核对定义版本。
 
-错误信息会留在会话记录里，而 Roam 只替自带的提供商清理其中的密钥，所以 `service-provider.ts` 自己清理 `errorMessage` 和 `diagnostics`。
+密钥读不出来时分两种情况，用 Roam 的 `valueUnavailable()` 区分：
+
+- 丢失、损坏或缺少密钥库的密钥：`info.status` 变成 `signInAgain`，定时刷新暂停，`authorize()` 抛出要求重新填写的错误。这个状态记的是密钥编号，不保存，对象启动时重新检查；重新填写后编号变化，立即恢复。手动刷新和 `authorize()` 每次仍会尝试读取，能读出来时也会恢复。
+- 密钥库的临时故障：状态不变，按刷新失败处理，15 分钟后再试。
+
+被拒绝的跳转在目录请求里抛出 `OutsideAddress`，在模型请求里变成 HTTP 400 的回答。模型请求里不能直接抛错：SDK 会包装成 “Connection error.”，pi-ai 和会话把它当作临时故障反复重试。
+
+### 去掉密钥
+
+服务端可能在报错里回显密钥，而会话记录会长期保存，Roam 只替自带的提供商清理。`service-provider.ts` 清理每个事件携带的消息里的 `errorMessage` 和 `diagnostics`。回答成功时也要清理：pi-ai 遇到严格工具被拒绝等情况会自动重试，并把第一次的报错写进 `diagnostics`。
+
+- 逐个替换字符串字段，不对整段 JSON 替换后再解析，否则末尾是反斜杠的密钥会破坏转义，真实错误随之丢失。
+- 少于 6 个字符的密钥只在独立出现时替换，否则会改坏正常的单词，也会影响按文字判断错误能否重试。
+- 目录请求的原文先去掉密钥再截断（`fetchCatalog()` 的 `cleanBody`）。模型请求的原文由 pi-ai 截断，`redactKey()` 会去掉截断处残留的前半段密钥。
 
 ### 刷新和每系最新
 
-- `ServiceAccount` 只在有页面或会话持有这个服务时存在，定时刷新也只在这时运行。目录满 4 小时（`REFRESH_MS`）后刷新，失败后 15 分钟（`RETRY_MS`）再试，地址或密钥变化后立即刷新。手动和定时刷新排队执行。
-- 刷新期间地址或密钥变了，请求中止，结果作废。
-- 刷新成功后先保存目录，再由定时检查更新 models.dev、执行“每系最新”，所以手动刷新不用等 models.dev。
+`ServiceAccount` 只在有页面或会话持有这个服务时存在，定时检查也只在这时运行。检查有三件事，到期时间都由当前状态算出：
+
+| 工作 | 什么时候到期 |
+|---|---|
+| 刷新目录 | 目录满 4 小时（`REFRESH_MS`）；上次失败后 15 分钟（`RETRY_MS`）；地址或密钥变化后立即。没有可用的密钥时不到期。 |
+| 更新 models.dev | 开关打开、`mayHaveLatest()` 认为可能有新版，或者有模型的参数要靠它补时，条件和 pi 扩展的 `needsModelsDev()` 相同。下载失败后约 30 分钟再试。 |
+| 更换模型 | 开关打开并且有可做的替换时，从最近一次 `authorize()` 或启用模型起满 10 分钟（`QUIET_MS`）。 |
+
+设置、目录、密钥或 models.dev 的状态变化后，调用 `plan()` 重新计算。增加新的触发条件时改到期时间的计算，不要在触发变化的地方记下“接下来要做什么”，否则容易漏掉某个入口。
+
+- 手动和定时刷新排队执行。刷新期间地址或密钥变了，请求中止，结果作废。
+- 更新 models.dev 在后台进行，不占用定时检查：连不上时要等 60 秒，期间换地址、换密钥和刷新目录都不能等它。
+- 没有 models.dev 数据，最近一次下载也失败时，`settings.modelsDevFailed` 为真，设置页在打开的开关下说明没有更换的原因。已有旧数据时照常使用。
 - 会话进程只在模型列表或 `modelsRefreshedAt` 变化时重新读取模型定义。models.dev 变化可能只影响列表里没有的字段（如最大输出），所以 `modelsRefreshedAt` 取目录刷新时间和 models.dev 变化时间中较晚的一个。
 
 Roam 里模型从列表中消失后，会话进程立即丢弃它的定义，正在运行的任务的下一次请求会以 “is not available” 失败，不会自动换成别的模型。Roam 没有给插件提供修改会话所选模型的接口。处理办法：
 
-- 自动更换前，服务要连续 10 分钟（`QUIET_MS`）没有请求，以最近一次 `authorize()` 的时间为准。单次工具调用超过 10 分钟的任务仍可能被打断。
+- 自动更换前，服务要连续 10 分钟没有请求。计时从取密钥（`authorize()`）开始，插件不知道请求什么时候结束，所以单次回答或工具调用超过 10 分钟的任务仍可能被打断。缓存保温的请求也会取密钥，更换随之推迟。
 - 用户打开开关或点“立即更换”时不等待。
 - 设置页显示等待中的替换和最近一次替换。会话里的提示由 Roam 显示。
+
+### 提示词缓存
+
+Roam 根据模型定义里的 `promptCache`（短缓存和长缓存的秒数）显示缓存设置（`PromptCacheSettings`）并决定何时保温，没有这个字段时两者都不起作用。`definitionOf()` 只给走 Anthropic 协议的 Claude 加上它：先取 pi-ai 自带目录的值，自带目录没有收录的模型用 `ANTHROPIC_PROMPT_CACHE`，即 Anthropic API 的 5 分钟和 1 小时。自带目录里 anthropic 的全部模型都是这两个值；Roam 1.10.0 的目录里没有 `claude-opus-5-6`，要靠后备值才能选长缓存。
+
+选择的时长由 Roam 放进每个请求的 `cacheRetention`，请求体由 pi-ai 生成，Claude 的长缓存是 `cache_control` 里的 `"ttl": "1h"`。设置属于整个服务，其他协议的模型也会收到 `cacheRetention`，pi-ai 按各自的 compat 决定发什么，如 OpenAI Responses 的 `prompt_cache_retention`。pi 扩展注册的模型不带 `promptCache`。
 
 ### 和 pi 扩展的差别
 
@@ -640,11 +669,11 @@ Roam 里模型从列表中消失后，会话进程立即丢弃它的定义，正
 
 `npm run check` 对两部分分别运行 `tsc`：Roam 部分用 `tsconfig.roam.json`，继承 Roam 的编译选项。`npm run test:roam` 用 Roam 的测试工具和 `node:test` 运行 `test/roam/`，需要 Node.js 26.15.1 或更高版本：
 
-- `server.test.ts`：目录、启用和停用、刷新失败、定时刷新、更换密钥和地址、“每系最新”、模型定义和权限。环境由 `service-world.ts` 搭建：真实的 things、登录和提供商插件，内存里的密钥库，`fake-service.ts` 的本地假服务。
+- `server.test.ts`：目录和重复的模型、启用和停用、刷新失败、定时检查、models.dev 下载、更换密钥和地址、密钥丢失和密钥库故障、“每系最新”、模型定义、权限，以及自带目录里参与查找的服务商名单。环境由 `service-world.ts` 搭建：真实的 things、登录和提供商插件，内存里的密钥库，`fake-service.ts` 的本地假服务。
 - `provider-kit.test.ts`：Roam 官方的 `modelProviderCases()`。
-- `service-provider.test.ts`：四个协议实际发出的请求、beta、跳转，以及错误信息里的密钥。
+- `service-provider.test.ts`：四个协议实际发出的请求、beta、缓存时长、跳转，以及错误信息和诊断信息里的密钥。
 - `request-guard.test.ts`：地址规范化、请求范围和去掉密钥。
-- `service-settings.test.tsx`：设置页的列表、搜索、开关、提示和中文界面。
+- `service-settings.test.tsx`：设置页的列表、搜索、开关、缓存设置、提示和中文界面。
 
 `test/roam/junctions.mjs` 在 Windows 上把目录符号链接换成目录联接，没有开启开发者模式时，Roam 的测试工具才能运行。`pi-roam plugin check` 也要建符号链接，可以同样加载它：
 
