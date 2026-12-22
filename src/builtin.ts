@@ -1,5 +1,4 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 
 export type BuiltinModel = Model<Api>;
 
@@ -40,16 +39,26 @@ const RESELLERS = new Set([
 	"cerebras",
 ]);
 
-let byProvider: Map<string, BuiltinModel[]> | undefined;
+/** pi 自带目录，按服务商分组。 */
+export type BuiltinCatalog = Map<string, BuiltinModel[]>;
 
-function catalog(): Map<string, BuiltinModel[]> {
-	if (!byProvider) {
-		byProvider = new Map();
-		for (const provider of getBuiltinProviders()) {
-			byProvider.set(provider, getBuiltinModels(provider) as BuiltinModel[]);
-		}
-	}
+let source: () => BuiltinCatalog = () => new Map();
+let byProvider: BuiltinCatalog | undefined;
+
+/** 设置从哪里读 pi 自带目录，第一次查找时读取。pi 扩展在 `host-pi.ts` 里设置，Roam 插件在加载完目录后设置。 */
+export function setBuiltinCatalogSource(read: () => BuiltinCatalog): void {
+	source = read;
+	byProvider = undefined;
+}
+
+function catalog(): BuiltinCatalog {
+	byProvider ??= source();
 	return byProvider;
+}
+
+/** 查找时会用到这个服务商的目录：模型原厂、其他直营服务商，以及只用来抄 compat 的 openai-codex。 */
+export function usesBuiltinProvider(provider: string): boolean {
+	return provider === "openai-codex" || !RESELLERS.has(provider);
 }
 
 /** 测试用：换掉 pi 自带目录。 */

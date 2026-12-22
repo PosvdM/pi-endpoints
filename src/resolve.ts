@@ -3,8 +3,10 @@ import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { splitBetas } from "./betas.ts";
 import { type BuiltinModel, findBuiltin, findBuiltinIn, type Vendor, vendorOf } from "./builtin.ts";
 import type { Catalog, CatalogModel } from "./catalog.ts";
-import { DEFAULT_API, type ModelOverride, type ServiceConfig } from "./config.ts";
 import { findModelsDev, type ModelsDevModel } from "./modelsdev.ts";
+import { baseUrlFor, DEFAULT_API, type ModelOverride, type ServiceConfig } from "./service.ts";
+
+export { baseUrlFor } from "./service.ts";
 
 /** 每个值来自哪一层：手动设置、服务端目录、pi 自带目录、models.dev，还是默认值。 */
 export type Source = "manual" | "server" | "pi" | "modelsdev" | "default";
@@ -140,17 +142,6 @@ export function selectApi(model: CatalogModel, service: ServiceConfig, override?
 /** openai-codex-responses、azure-openai-responses 和 openai-responses 用同一套 compat。 */
 function compatFamily(api: Api): Api {
 	return api === "openai-codex-responses" || api === "azure-openai-responses" ? "openai-responses" : api;
-}
-
-export function baseUrlFor(root: string, api: Api): string {
-	switch (api) {
-		case "anthropic-messages":
-			return root;
-		case "google-generative-ai":
-			return `${root}/v1beta`;
-		default:
-			return `${root}/v1`;
-	}
 }
 
 function pick<T>(manual: T | undefined, server: T | undefined, pi: T | undefined, modelsDev: T | undefined, fallback: T): Sourced<T> {
@@ -347,6 +338,13 @@ export function resolveService(service: ServiceConfig, catalog: Catalog | undefi
 		if (!known.has(id)) resolved.push(resolveModel(service, { id }, catalog, catalog !== undefined));
 	}
 	return resolved;
+}
+
+const FALLBACK_SOURCES = new Set<Source>(["modelsdev", "default"]);
+
+/** 上下文、最大输出、输入、思考或价格里有取自 models.dev 或默认值的，需要 models.dev 的数据。 */
+export function usesFallback(model: ResolvedModel): boolean {
+	return [model.contextWindow, model.maxTokens, model.input, model.reasoning, model.cost].some((value) => FALLBACK_SOURCES.has(value.source));
 }
 
 export function toProviderModel(model: ResolvedModel): ChatModelConfig {

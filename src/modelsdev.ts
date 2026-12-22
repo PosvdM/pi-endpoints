@@ -1,6 +1,5 @@
 import type { ModelCost } from "@earendil-works/pi-ai";
 import { candidateIds, type Vendor } from "./builtin.ts";
-import { loadModelsDevFile, modelsDevPath, saveModelsDevFile } from "./config.ts";
 
 /** models.dev 的 v2 完整目录，`base_model` 继承已经合并好。 */
 export const MODELS_DEV_URL = "https://models.dev/experimental/v2.0/api.json";
@@ -200,6 +199,21 @@ export function extractModelsDev(body: unknown): ModelsDevFile["providers"] {
 	return providers;
 }
 
+/** 本地文件的读写，由宿主提供。 */
+export interface ModelsDevStorage {
+	/** 读本地文件，没有或损坏时返回 undefined，格式由这里检查。 */
+	load(): unknown;
+	/** 发请求前调用，确定写到哪里，返回写入函数。 */
+	target(): (file: ModelsDevFile) => void;
+}
+
+let storage: ModelsDevStorage = { load: () => undefined, target: () => () => {} };
+
+/** 设置本地文件的读写。pi 扩展在 `host-pi.ts` 里设置，Roam 插件用 Roam 的缓存目录。 */
+export function setModelsDevStorage(next: ModelsDevStorage): void {
+	storage = next;
+}
+
 let data: ModelsDevFile | undefined;
 let index: Map<string, Map<string, ModelsDevModel>> | undefined;
 let inflight: Promise<boolean> | undefined;
@@ -245,7 +259,7 @@ function setData(next: ModelsDevFile | undefined): void {
  * 返回模型数据有没有变化，变化时调用方要重新注册。
  */
 export function loadModelsDev(): boolean {
-	const next = validFile(loadModelsDevFile());
+	const next = validFile(storage.load());
 	// 本进程下载失败后，别的 pi 成功检查过时，清掉旧的失败原因和退避；读到的还是失败前的文件时保留。
 	if (next && failedAt !== undefined && next.checkedAt > failedAt) {
 		failedAt = undefined;
@@ -317,7 +331,7 @@ async function run(): Promise<boolean> {
 	const changed = loadModelsDev();
 	if (!due(Date.now())) return changed;
 	// 请求期间测试可能换掉 pi 配置目录，路径在发请求前确定。
-	const path = modelsDevPath();
+	const save = storage.target();
 	fetching = true;
 	try {
 		const result = await download(data?.etag);
@@ -325,11 +339,11 @@ async function run(): Promise<boolean> {
 		if (result === "not-modified") {
 			if (!data) throw new Error("models.dev 返回 304，但本地没有数据");
 			const next = { ...data, checkedAt: now };
-			saveModelsDevFile(next, path);
+			save(next);
 			data = next;
 		} else {
 			const next: ModelsDevFile = { version: FILE_VERSION, etag: result.etag, fetchedAt: now, checkedAt: now, providers: result.providers };
-			saveModelsDevFile(next, path);
+			save(next);
 			setData(next);
 		}
 		failedAt = undefined;

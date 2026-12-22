@@ -1,7 +1,7 @@
 import { type Api, getSupportedThinkingLevels, type Model, type ThinkingLevel, type ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Catalog, CatalogModel } from "./catalog.ts";
-import { normalizeRoot, type ServiceConfig } from "./config.ts";
+import { normalizeRoot, type ServiceConfig } from "./service.ts";
 import type { Endpoints } from "./endpoints.ts";
 import { baseUrlFor, isChatModel, type ResolvedModel } from "./resolve.ts";
 
