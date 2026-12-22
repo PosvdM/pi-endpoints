@@ -13,5 +13,6 @@
 		"checkJs": true,
 		"types": ["node"]
 	},
-	"include": ["src", "test"]
+	"include": ["src", "test"],
+	"exclude": ["src/roam", "test/roam"]
 }

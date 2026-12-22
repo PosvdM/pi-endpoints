@@ -1,6 +1,5 @@
 import type { ModelCost } from "@earendil-works/pi-ai";
 import { candidateIds, type Vendor } from "./builtin.ts";
-import { loadModelsDevFile, modelsDevPath, saveModelsDevFile } from "./config.ts";
 
 /** models.dev 的 v2 完整目录，`base_model` 继承已经合并好。 */
 export const MODELS_DEV_URL = "https://models.dev/experimental/v2.0/api.json";
@@ -200,6 +199,21 @@ export function extractModelsDev(body: unknown): ModelsDevFile["providers"] {
 	return providers;
 }
 
+/** 本地文件的读写，由宿主提供。 */
+export interface ModelsDevStorage {
+	/** 读本地文件，没有或损坏时返回 undefined，格式由这里检查。 */
+	load(): unknown;
+	/** 发请求前调用，确定写到哪里，返回写入函数。 */
+	target(): (file: ModelsDevFile) => void;
+}
+
+let storage: ModelsDevStorage = { load: () => undefined, target: () => () => {} };
+
+/** 设置本地文件的读写。pi 扩展在 `host-pi.ts` 里设置，Roam 插件用 Roam 的缓存目录。 */
+export function setModelsDevStorage(next: ModelsDevStorage): void {
+	storage = next;
+}
+
 let data: ModelsDevFile | undefined;
 let index: Map<string, Map<string, ModelsDevModel>> | undefined;
 let inflight: Promise<boolean> | undefined;
@@ -245,7 +259,7 @@ function setData(next: ModelsDevFile | undefined): void {
  * 返回模型数据有没有变化，变化时调用方要重新注册。
  */
 export function loadModelsDev(): boolean {
-	const next = validFile(loadModelsDevFile());
+	const next = validFile(storage.load());
 	// 本进程下载失败后，别的 pi 成功检查过时，清掉旧的失败原因和退避；读到的还是失败前的文件时保留。
 	if (next && failedAt !== undefined && next.checkedAt > failedAt) {
 		failedAt = undefined;
@@ -305,37 +319,47 @@ export function hasModelsDevData(): boolean {
 /**
  * 到期时拉取 models.dev。同一进程里同时只发一个请求，并发的调用共用同一个结果。
  * 不会失败，失败原因记在 `modelsDevStatus().error`。返回模型数据有没有变化。
+ *
+ * `signal` 中止这次下载，不算失败，之后的调用立即重新下载。它属于发起下载的调用，共用结果的调用传入的不起作用。
  */
-export function updateModelsDev(): Promise<boolean> {
-	inflight ??= run().finally(() => {
-		inflight = undefined;
+export function updateModelsDev(signal?: AbortSignal): Promise<boolean> {
+	if (inflight) return inflight;
+	const release = () => {
+		if (inflight === task) inflight = undefined;
+	};
+	const task: Promise<boolean> = run(signal).finally(() => {
+		signal?.removeEventListener("abort", release);
+		release();
 	});
-	return inflight;
+	inflight = task;
+	signal?.addEventListener("abort", release, { once: true });
+	return task;
 }
 
-async function run(): Promise<boolean> {
+async function run(signal: AbortSignal | undefined): Promise<boolean> {
 	const changed = loadModelsDev();
 	if (!due(Date.now())) return changed;
 	// 请求期间测试可能换掉 pi 配置目录，路径在发请求前确定。
-	const path = modelsDevPath();
+	const save = storage.target();
 	fetching = true;
 	try {
-		const result = await download(data?.etag);
+		const result = await download(data?.etag, signal);
 		const now = Date.now();
 		if (result === "not-modified") {
 			if (!data) throw new Error("models.dev 返回 304，但本地没有数据");
 			const next = { ...data, checkedAt: now };
-			saveModelsDevFile(next, path);
+			save(next);
 			data = next;
 		} else {
 			const next: ModelsDevFile = { version: FILE_VERSION, etag: result.etag, fetchedAt: now, checkedAt: now, providers: result.providers };
-			saveModelsDevFile(next, path);
+			save(next);
 			setData(next);
 		}
 		failedAt = undefined;
 		lastError = undefined;
 		return changed || result !== "not-modified";
 	} catch (error) {
+		if (signal?.aborted) return changed;
 		failedAt = Date.now();
 		lastError = describe(error);
 		return changed;
@@ -344,12 +368,13 @@ async function run(): Promise<boolean> {
 	}
 }
 
-async function download(etag: string | undefined): Promise<"not-modified" | { etag?: string; providers: ModelsDevFile["providers"] }> {
+async function download(etag: string | undefined, signal: AbortSignal | undefined): Promise<"not-modified" | { etag?: string; providers: ModelsDevFile["providers"] }> {
 	const headers: Record<string, string> = { Accept: "application/json" };
 	if (etag) headers["If-None-Match"] = etag;
+	const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
 	let response: Response;
 	try {
-		response = await fetch(MODELS_DEV_URL, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+		response = await fetch(MODELS_DEV_URL, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
 	} catch (error) {
 		if (error instanceof Error && error.name === "TimeoutError") throw new Error(`models.dev 在 ${FETCH_TIMEOUT_MS / 1000} 秒内没有响应`);
 		throw error;

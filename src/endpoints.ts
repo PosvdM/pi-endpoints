@@ -3,7 +3,7 @@ import { streamSimpleAnthropic } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { withBetas } from "./betas.ts";
 import { builtinProviderIds } from "./builtin.ts";
-import { type Catalog, CatalogError, fetchCatalog } from "./catalog.ts";
+import { type Catalog, describeError, fetchCatalog } from "./catalog.ts";
 import {
 	dict,
 	type EndpointsConfig,
@@ -26,8 +26,11 @@ import {
 	type StateFile,
 } from "./config.ts";
 import { replaceModels } from "./defaults.ts";
-import { type LatestResult, mayReplace, pickLatest, type Replacement } from "./family.ts";
+import type { LatestResult, Replacement } from "./family.ts";
+// 注入 pi 自带的模型目录和 models.dev 文件的位置，要在读取它们之前执行。
+import "./host-pi.ts";
 import { generateImages, IMAGE_API } from "./images.ts";
+import { latestFor, mayHaveLatest } from "./latest.ts";
 import { hasModelsDevData, loadModelsDev, updateModelsDev } from "./modelsdev.ts";
 import { hostSupportsNativePersistent, PERSISTENT_LEVEL, persistentEffortForModel, pickPersistentFallbackEffort } from "./persistent.ts";
 import {
@@ -36,10 +39,9 @@ import {
 	type ResolvedModel,
 	resolveModel,
 	resolveService,
-	serverHidden,
-	type Source,
 	SUPPORTED_APIS,
 	toProviderModel,
+	usesFallback,
 } from "./resolve.ts";
 
 export interface ServiceStatus {
@@ -273,16 +275,13 @@ export class Endpoints {
 	}
 
 	/**
-	 * 开关关着的服务在拿到 models.dev 后有没有可能算出替换，前提同 `planLatest()`。保守判断（`mayReplace()`）：
-	 * 候选只去掉不依赖 models.dev 的隐藏模型（`serverHidden()`），不用 models.dev 已有的分类，分类变了也能重新下载。
+	 * 开关关着的服务在拿到 models.dev 后有没有可能算出替换，前提同 `planLatest()`，判断方法见 `mayHaveLatest()`。
 	 * 可能有替换时才需要 models.dev 来排除非对话模型，目录里没有候选新版的服务不触发下载。
 	 */
 	private mayHaveUpdates(service: ServiceConfig): boolean {
 		if (service.latestPerFamily || service.disabled || service.enabled.length === 0) return false;
 		const catalog = latestCatalog(service, this.cache[service.name]);
-		if (!catalog) return false;
-		const candidates = catalog.models.filter((model) => !serverHidden(model)).map((model) => model.id);
-		return mayReplace(service.enabled, candidates, catalog.models.map((model) => model.id));
+		return catalog !== undefined && mayHaveLatest(service, catalog);
 	}
 
 	/**
@@ -405,10 +404,7 @@ export class Endpoints {
 		if (!service.latestPerFamily && !force) return undefined;
 		const usable = latestCatalog(service, catalog);
 		if (!usable || !hasModelsDevData()) return undefined;
-		const models = usable.models.map((model) => resolveModel(service, model, usable));
-		const candidates = models.filter((model) => !model.hidden && isChatModel(model)).map((model) => model.id);
-		const result = pickLatest(service.enabled, candidates, usable.models.map((model) => model.id));
-		return result.replacements.length ? result : undefined;
+		return latestFor(service, usable);
 	}
 
 	/**
@@ -842,12 +838,6 @@ function requireIn(files: Files, name: string): ServiceConfig {
 	return service;
 }
 
-const FALLBACK_SOURCES = new Set<Source>(["modelsdev", "default"]);
-
-function usesFallback(model: ResolvedModel): boolean {
-	return [model.contextWindow, model.maxTokens, model.input, model.reasoning, model.cost].some((value) => FALLBACK_SOURCES.has(value.source));
-}
-
 const TYPE_LABELS: Record<string, string> = {
 	decision: "分类模型",
 	image: "图片生成模型",
@@ -992,13 +982,4 @@ function imageModels(service: ServiceConfig) {
 		output: ["image"] as ("text" | "image")[],
 		cost: { ...ZERO_COST },
 	}));
-}
-
-export function describeError(error: unknown): string {
-	if (error instanceof CatalogError) return error.body ? `${error.message}：${error.body}` : error.message;
-	if (error instanceof Error) {
-		const cause = (error as Error & { cause?: unknown }).cause;
-		return cause instanceof Error ? `${error.message}（${cause.message}）` : error.message;
-	}
-	return String(error);
 }

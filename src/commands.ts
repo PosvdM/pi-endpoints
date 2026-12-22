@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { describeError, type Endpoints } from "./endpoints.ts";
+import { describeError } from "./catalog.ts";
+import type { Endpoints } from "./endpoints.ts";
 import { type WebUI, startWebUI } from "./web/server.ts";
 
 /** `/endpoints` 打开管理页，服务、密钥和模型配置都在管理页里完成。 */

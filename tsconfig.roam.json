@@ -1,0 +1,8 @@
+{
+	"extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
+	"compilerOptions": {
+		// 设置页复用 src/web/app/util.js 里的排序。
+		"allowJs": true
+	},
+	"include": ["src/roam", "test/roam"]
+}

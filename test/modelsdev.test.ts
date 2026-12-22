@@ -14,6 +14,7 @@ import {
 	setModelsDevForTest,
 	updateModelsDev,
 } from "../src/modelsdev.ts";
+import "../src/host-pi.ts";
 import { useTempAgentDir } from "./helpers.ts";
 
 /** v2 目录里的一个对话模型，字段按 models.dev 的结构写。 */

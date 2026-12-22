@@ -51,7 +51,7 @@ function strings(value: unknown): string[] | undefined {
 
 /** 解析 `GET /v1/models` 的 `{ data: [...] }`，兼容 Magpie 这类带扩展字段的返回。 */
 export function parseOpenAIModels(body: unknown): CatalogModel[] {
-	if (!isObject(body) || !Array.isArray(body.data)) throw new Error("返回内容不是 OpenAI 格式的模型列表（缺少 data 数组）");
+	if (!isObject(body) || !Array.isArray(body.data)) throw new CatalogError("返回内容不是 OpenAI 格式的模型列表（缺少 data 数组）");
 	const models: CatalogModel[] = [];
 	for (const entry of body.data) {
 		if (!isObject(entry)) continue;
@@ -121,17 +121,36 @@ export class CatalogError extends Error {
 	}
 }
 
-async function getJson(url: string, apiKey: string, headers: Record<string, string>, signal?: AbortSignal) {
+export function describeError(error: unknown): string {
+	if (error instanceof CatalogError) return error.body ? `${error.message}：${error.body}` : error.message;
+	if (error instanceof Error) {
+		const cause = (error as Error & { cause?: unknown }).cause;
+		return cause instanceof Error ? `${error.message}（${cause.message}）` : error.message;
+	}
+	return String(error);
+}
+
+export interface FetchCatalogOptions {
+	headers?: Record<string, string>;
+	signal?: AbortSignal;
+	/** 代替全局 `fetch`，Roam 用它限制请求只能发到服务地址下。 */
+	fetch?: typeof globalThis.fetch;
+	/** 处理放进 `CatalogError.body` 的服务端原文，在截断之前调用。Roam 用它去掉密钥，截断后可能只剩半个密钥，无法识别。 */
+	cleanBody?: (body: string) => string;
+}
+
+async function getJson(url: string, apiKey: string, headers: Record<string, string>, options: FetchCatalogOptions) {
+	const { signal, fetch = globalThis.fetch, cleanBody = (body: string) => body } = options;
 	const response = await fetch(url, {
 		headers: { ...headers, Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
 		signal,
 	});
 	const body = await response.text();
-	if (!response.ok) throw new CatalogError(`${url} 返回 ${response.status}`, response.status, body.slice(0, 2000));
+	if (!response.ok) throw new CatalogError(`${url} 返回 ${response.status}`, response.status, cleanBody(body).slice(0, 2000));
 	try {
 		return JSON.parse(body) as unknown;
 	} catch {
-		throw new CatalogError(`${url} 返回的不是 JSON`, response.status, body.slice(0, 2000));
+		throw new CatalogError(`${url} 返回的不是 JSON`, response.status, cleanBody(body).slice(0, 2000));
 	}
 }
 
@@ -139,13 +158,13 @@ async function getJson(url: string, apiKey: string, headers: Record<string, stri
 export async function fetchCatalog(
 	root: string,
 	apiKey: string,
-	options: { headers?: Record<string, string>; signal?: AbortSignal } = {},
+	options: FetchCatalogOptions = {},
 ): Promise<Catalog> {
 	const headers = options.headers ?? {};
-	const plain = parseOpenAIModels(await getJson(`${root}/v1/models`, apiKey, headers, options.signal));
+	const plain = parseOpenAIModels(await getJson(`${root}/v1/models`, apiKey, headers, options));
 	let codex: CatalogModel[] | undefined;
 	try {
-		codex = parseCodexModels(await getJson(`${root}/v1/models?client_version=pi`, apiKey, headers, options.signal));
+		codex = parseCodexModels(await getJson(`${root}/v1/models?client_version=pi`, apiKey, headers, options));
 	} catch (error) {
 		if (options.signal?.aborted) throw error;
 		// 多数服务不认这个参数，出错就只用普通目录。
