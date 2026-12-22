@@ -15,9 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      # Roam 的测试工具需要 Node.js 26.15.1 或更高版本。
       - uses: actions/setup-node@v6
         with:
-          node-version: "24"
+          node-version: "26"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
       # Trusted Publishing 需要 npm 11.5.1 或更高版本。
@@ -25,6 +26,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - run: npm run test:roam
       - name: 检查 Release 标签和 package.json 的版本一致
         env:
           TAG: ${{ github.event.release.tag_name }}
