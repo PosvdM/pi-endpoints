@@ -592,7 +592,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 | `service-models.ts` | 合并目录里重复的模型，把目录解析成 Roam 要的摘要、设置页的行和模型定义。 |
 | `refresh-problem.ts` | 把刷新失败的原因转成界面文字和详细原因，去掉服务端原文里的密钥。 |
 | `request-guard.ts` | 限制请求范围的 `guardedFetch()`，以及去掉密钥的 `redactKey()`。服务端和会话进程都用。 |
-| `worker.ts`、`service-provider.ts` | 会话进程的入口和请求代码：按协议调用 pi-ai，追加 beta，去掉回答里的密钥。 |
+| `worker.ts`、`service-provider.ts` | 会话进程的入口和请求代码：按协议调用 pi-ai，把 Claude 的所选档位写到请求顶层，追加 beta，去掉回答里的密钥。 |
 | `web.tsx`、`service-make.tsx`、`service-settings.tsx`、`model-list.tsx` | 页面入口、新建表单、状态行和设置页、模型列表。 |
 
 手动安装时文件夹里没有 `node_modules`。Roam 打包插件时，只有被导入的 npm 包才需要存在，管理页用的第三方模块不经过导入，不影响加载。`src/roam/` 及它引用的文件运行时只能导入 `@earendil-works/pi-roam/v1*`、React、Elanor 和 Node 自带模块，`@earendil-works/pi-ai` 只能用 `import type`。`test/package.test.ts` 检查这一点。
@@ -673,6 +673,15 @@ Roam 根据模型定义里的 `promptCache`（短缓存和长缓存的秒数）�
 
 选择的时长由 Roam 放进每个请求的 `cacheRetention`，请求体由 pi-ai 生成，Claude 的长缓存是 `cache_control` 里的 `"ttl": "1h"`。设置属于整个服务，其他协议的模型也会收到 `cacheRetention`，pi-ai 按协议和 compat 决定发什么：compat 里有 `supportsExplicitPromptCacheMode` 的 GPT-6.x 发 `prompt_cache_options`（`"ttl": "30m"`）；背后是 Codex 的 GPT 和走 `openai-completions` 的模型发 `prompt_cache_retention`（`"24h"`）；走 Anthropic 协议的其他模型和 Claude 一样带 `"ttl": "1h"`。pi 扩展注册的模型不带 `promptCache`。
 
+### Claude 的思考档位
+
+Magpie 等服务只读请求顶层的 `output_config.effort`（[yetone/magpie#6842](https://github.com/yetone/magpie/issues/6842)），所以 Roam 插件保证所选档位写在顶层：
+
+- 模型带 `supportsMidConvoEffort` 时，pi-ai 把顶层固定写成 `low`，所选档位写在最后一条消息里。`service-provider.ts` 的 `withTopLevelEffort()` 把顶层改成所选档位，其余内容不变。代价是对话中途更换档位时，已有的提示词缓存可能失效。不能改为关闭这个标志：pi-ai 靠它发送 `block_binding: { prefix_mismatch_behavior: "drop_block" }`，没有时，思考块和前文对不上的请求可能被 API 以 400 拒绝。
+- pi-ai 自带目录没有收录、名字含 `claude`、有 `xhigh` 或 `max` 档位的模型，由 `definitionOf()` 加上 `forceAdaptiveThinking`。没有它时，pi-ai 只发送思考预算，`xhigh` 和 `max` 的预算与 `high` 相同。Roam 1.10.0 的目录里没有 `claude-opus-5-6`，要靠这条规则才能使用这两档。
+
+pi 扩展不做这些调整，需要时在管理页手动填写 compat：`{ "forceAdaptiveThinking": true }` 对应第二条；`{ "supportsMidConvoEffort": false }` 能让档位写在顶层，但请求不再带 `block_binding`，只适合自己处理思考块校验的服务，如 Magpie。
+
 ### 和 pi 扩展的差别
 
 没有手动参数、自定义请求头、密钥环境变量、图像模型、Persistent 模式和从 pi 导入配置。`resolveService()` 收到的 `overrides` 总是空的。
@@ -683,7 +692,7 @@ Roam 根据模型定义里的 `promptCache`（短缓存和长缓存的秒数）�
 
 - `server.test.ts`：目录和重复的模型、启用和停用、刷新失败、定时检查、models.dev 下载、更换密钥和地址、密钥丢失和密钥库故障、“每系最新”、模型定义、权限，以及自带目录里参与查找的服务商名单。环境由 `service-world.ts` 搭建：真实的 things、登录和提供商插件，内存里的密钥库，`fake-service.ts` 的本地假服务。
 - `provider-kit.test.ts`：Roam 官方的 `modelProviderCases()`。
-- `service-provider.test.ts`：四个协议实际发出的请求、beta、缓存时长、跳转，以及错误信息和诊断信息里的密钥。
+- `service-provider.test.ts`：四个协议实际发出的请求、beta、Claude 的思考档位、缓存时长、跳转，以及错误信息和诊断信息里的密钥。
 - `request-guard.test.ts`：地址规范化、请求范围和去掉密钥。
 - `service-settings.test.tsx`：设置页的列表、搜索、开关、缓存设置、提示和中文界面。
 
