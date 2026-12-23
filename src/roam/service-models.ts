@@ -69,9 +69,10 @@ function isNativeClaude(model: ResolvedModel): boolean {
 /**
  * 自带目录没有收录的 Claude 抄不到 `forceAdaptiveThinking`，pi-ai 会改发思考预算，`xhigh` 和 `max` 的预算与 `high` 相同。
  * 有这两档的 Claude 都支持 adaptive thinking，所以据此补上，让 pi-ai 发送 effort。
+ * 名字里没有 claude 的不补：中转站的路由组也会标 `owned_by: claude`，背后是什么模型看不出来。
  */
 function needsAdaptiveThinking(model: ResolvedModel): boolean {
-	if (!isNativeClaude(model) || findBuiltinIn("anthropic", model.id) !== undefined) return false;
+	if (!isNativeClaude(model) || !model.id.toLowerCase().includes("claude") || findBuiltinIn("anthropic", model.id) !== undefined) return false;
 	const levels = supportedLevels(model.reasoning.value, model.thinkingLevelMap.value);
 	return levels.includes("xhigh") || levels.includes("max");
 }

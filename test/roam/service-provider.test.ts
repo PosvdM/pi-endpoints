@@ -300,14 +300,39 @@ describe("Claude 的思考档位写在请求顶层", () => {
 		assert.deepEqual(seen, ["medium"], "调用方的 onPayload 看到改过的请求体");
 	});
 
-	it("自带目录没有收录、也没有 xhigh 和 max 的 Claude 仍发送思考预算", async () => {
+	it("关闭思考时不发送档位，之前的回答用过档位也一样", async () => {
 		service.answer = (_request, response) => {
 			sse(response, ANTHROPIC_ANSWER);
 			return true;
 		};
-		await ask(definition({ id: "claude-old", ownedBy: "anthropic", reasoningLevels: ["low", "medium", "high"] }), { reasoning: "high" });
-		assert.equal(only().json.thinking.type, "enabled");
+		const model = definition({ ...entry("claude-opus-5-5"), reasoningLevels: ["none", ...LEVELS] });
+		const user = (content: string) => ({ role: "user" as const, content, timestamp: 1 });
+		const first = await ownModels(model).streamSimple(model, { messages: [user("hi")] }, { apiKey: KEY, reasoning: "max" }).result();
+		await ownModels(model).streamSimple(model, { messages: [user("hi"), first, user("again")] }, { apiKey: KEY }).result();
+		const body = JSON.parse(service.requests[1]!.body) as Record<string, any>;
+		assert.deepEqual(body.thinking, { type: "disabled" });
+		assert.equal(body.output_config, undefined);
+		assert.ok(body.messages.every((message: any) => message.output_config === undefined));
 	});
+
+	const budget: readonly (readonly [string, CatalogModel])[] = [
+		["自带目录没有收录、也没有 xhigh 和 max 的 Claude", { ...entry("claude-old"), reasoningLevels: ["low", "medium", "high"] }],
+		["自带目录标明不用 adaptive thinking 的 Claude", entry("claude-opus-4-5")],
+		["标成 claude 的路由组", { ...entry("group/any"), ownedBy: "claude" }],
+		["走 Anthropic 协议的其他模型", { id: "kimi-k3", nativeEndpoints: ["/v1/messages"], reasoningLevels: LEVELS }],
+	];
+	for (const [name, model] of budget) {
+		it(`${name}仍发送思考预算`, async () => {
+			const { compat: _, ...old } = BUILTIN;
+			setBuiltinCatalogSource(() => new Map([["anthropic", [BUILTIN, { ...old, id: "claude-opus-4-5" } as BuiltinModel]]]));
+			service.answer = (_request, response) => {
+				sse(response, ANTHROPIC_ANSWER);
+				return true;
+			};
+			await ask(definition(model), { reasoning: "high" });
+			assert.equal(only().json.thinking.type, "enabled");
+		});
+	}
 
 	it("不能调节思考的 Claude 不发送思考参数", async () => {
 		service.answer = (_request, response) => {
