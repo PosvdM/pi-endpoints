@@ -673,6 +673,15 @@ Roam 根据模型定义里的 `promptCache`（短缓存和长缓存的秒数）�
 
 选择的时长由 Roam 放进每个请求的 `cacheRetention`，请求体由 pi-ai 生成，Claude 的长缓存是 `cache_control` 里的 `"ttl": "1h"`。设置属于整个服务，其他协议的模型也会收到 `cacheRetention`，pi-ai 按协议和 compat 决定发什么：compat 里有 `supportsExplicitPromptCacheMode` 的 GPT-6.x 发 `prompt_cache_options`（`"ttl": "30m"`）；背后是 Codex 的 GPT 和走 `openai-completions` 的模型发 `prompt_cache_retention`（`"24h"`）；走 Anthropic 协议的其他模型和 Claude 一样带 `"ttl": "1h"`。pi 扩展注册的模型不带 `promptCache`。
 
+### Claude 的思考档位
+
+Magpie 等服务只读请求顶层的 `output_config.effort`（[yetone/magpie#6842](https://github.com/yetone/magpie/issues/6842)），所以 Roam 插件保证所选档位写在顶层：
+
+- 模型带 `supportsMidConvoEffort` 时，pi-ai 把顶层固定写成 `low`，所选档位写在最后一条消息里。`service-provider.ts` 的 `withTopLevelEffort()` 把顶层改成所选档位，其余内容不变。代价是对话中途更换档位时，已有的提示词缓存可能失效。不能改为关闭这个标志：pi-ai 靠它发送 `block_binding: { prefix_mismatch_behavior: "drop_block" }`，没有时，思考块和前文对不上的请求可能被 API 以 400 拒绝。
+- pi-ai 自带目录没有收录、但有 `xhigh` 或 `max` 档位的 Claude，由 `definitionOf()` 加上 `forceAdaptiveThinking`。没有它时，pi-ai 只发送思考预算，`xhigh` 和 `max` 的预算与 `high` 相同。Roam 1.10.0 的目录里没有 `claude-opus-5-6`，要靠这条规则才能使用这两档。
+
+pi 扩展不做这些调整，需要时在管理页手动填写 compat。
+
 ### 和 pi 扩展的差别
 
 没有手动参数、自定义请求头、密钥环境变量、图像模型、Persistent 模式和从 pi 导入配置。`resolveService()` 收到的 `overrides` 总是空的。
@@ -683,7 +692,7 @@ Roam 根据模型定义里的 `promptCache`（短缓存和长缓存的秒数）�
 
 - `server.test.ts`：目录和重复的模型、启用和停用、刷新失败、定时检查、models.dev 下载、更换密钥和地址、密钥丢失和密钥库故障、“每系最新”、模型定义、权限，以及自带目录里参与查找的服务商名单。环境由 `service-world.ts` 搭建：真实的 things、登录和提供商插件，内存里的密钥库，`fake-service.ts` 的本地假服务。
 - `provider-kit.test.ts`：Roam 官方的 `modelProviderCases()`。
-- `service-provider.test.ts`：四个协议实际发出的请求、beta、缓存时长、跳转，以及错误信息和诊断信息里的密钥。
+- `service-provider.test.ts`：四个协议实际发出的请求、beta、Claude 的思考档位、缓存时长、跳转，以及错误信息和诊断信息里的密钥。
 - `request-guard.test.ts`：地址规范化、请求范围和去掉密钥。
 - `service-settings.test.tsx`：设置页的列表、搜索、开关、缓存设置、提示和中文界面。
 

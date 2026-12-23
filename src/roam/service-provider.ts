@@ -54,7 +54,8 @@ export function serviceProvider(fetch?: typeof globalThis.fetch): Provider {
 			async () => {
 				const { betas = [], baseUrl: root, ...rest } = model as ServiceModel;
 				const sent = { ...rest, baseUrl: baseUrlFor(root, model.api) };
-				const guarded = { ...withBetas(options, [...betas]), fetch: answeringRedirects(guardedFetch(root, options?.fetch ?? fetch)) } as O;
+				const adjusted = withBetas(model.api === "anthropic-messages" ? withTopLevelEffort(options) : options, [...betas]);
+				const guarded = { ...adjusted, fetch: answeringRedirects(guardedFetch(root, options?.fetch ?? fetch)) } as O;
 				return redacted(run(streamsOf(model.api), sent, guarded), options?.apiKey ?? "");
 			},
 			undefined,
@@ -69,6 +70,25 @@ export function serviceProvider(fetch?: typeof globalThis.fetch): Provider {
 		getModels: () => [],
 		stream: (model, context, options) => send(model, options as StreamOptions | undefined, (streams, sent, sentOptions) => streams.stream(sent, context, sentOptions)),
 		streamSimple: (model, context, options) => send(model, options, (streams, sent, sentOptions) => streams.streamSimple(sent, context, sentOptions)),
+	};
+}
+
+type EffortCarrier = { readonly output_config?: { readonly effort?: string } };
+
+/**
+ * 把请求顶层的 `output_config.effort` 改成本次所选的档位，再交给调用方原有的 `onPayload`。模型带 `supportsMidConvoEffort` 时，
+ * pi-ai 把顶层固定写成 `low`，所选档位只写在最后一条消息里，只读顶层的服务（如 Magpie）会一直按 `low` 运行。
+ * 不能改为关闭这个标志：pi-ai 靠它发送 `block_binding`，没有时，思考块和前文对不上的请求可能被 API 以 400 拒绝。
+ */
+function withTopLevelEffort(options: StreamOptions | undefined): StreamOptions {
+	return {
+		...options,
+		onPayload: async (payload, model) => {
+			const params = payload as EffortCarrier & { readonly messages?: readonly EffortCarrier[] };
+			const effort = params.messages?.at(-1)?.output_config?.effort;
+			const next = effort === undefined ? params : { ...params, output_config: { ...params.output_config, effort } };
+			return (await options?.onPayload?.(next, model)) ?? next;
+		},
 	};
 }
 

@@ -260,3 +260,64 @@ it("选长缓存时，Claude 的请求带 1 小时的 ttl，短缓存不带", as
 	assert.deepEqual([...new Set(controls[0])], ['{"type":"ephemeral","ttl":"1h"}']);
 	assert.deepEqual([...new Set(controls[1])], ['{"type":"ephemeral"}']);
 });
+
+describe("Claude 的思考档位写在请求顶层", () => {
+	const LEVELS = ["low", "medium", "high", "xhigh", "max"];
+	const entry = (id: string) => ({ id, ownedBy: "anthropic", reasoningLevels: LEVELS });
+
+	// 5-5 在自带目录里，带 supportsMidConvoEffort；5-6 不在，没有可抄的 compat。
+	for (const id of ["claude/claude-opus-5-5", "claude/claude-opus-5-6"]) {
+		it(id, async () => {
+			service.answer = (_request, response) => {
+				sse(response, ANTHROPIC_ANSWER);
+				return true;
+			};
+			for (const reasoning of LEVELS) await ask(definition(entry(id)), { reasoning });
+			const bodies = service.requests.map(({ body }) => JSON.parse(body) as Record<string, any>);
+			assert.deepEqual(bodies.map((body) => body.output_config?.effort), LEVELS);
+			for (const body of bodies) assert.equal(body.thinking.type, "adaptive");
+		});
+	}
+
+	it("对话中途更换档位时，顶层用这一次的，保留消息里的档位和思考块的处理方式", async () => {
+		service.answer = (_request, response) => {
+			sse(response, ANTHROPIC_ANSWER);
+			return true;
+		};
+		const model = definition(entry("claude/claude-opus-5-5"));
+		const user = (content: string) => ({ role: "user" as const, content, timestamp: 1 });
+		const first = await ownModels(model).streamSimple(model, { messages: [user("hi")] }, { apiKey: KEY, reasoning: "max" }).result();
+		const seen: unknown[] = [];
+		const onPayload = (payload: unknown) => {
+			seen.push((payload as Record<string, any>).output_config.effort);
+			return undefined;
+		};
+		await ownModels(model).streamSimple(model, { messages: [user("hi"), first, user("again")] }, { apiKey: KEY, reasoning: "medium", onPayload }).result();
+		const body = JSON.parse(service.requests[1]!.body) as Record<string, any>;
+		assert.equal(body.output_config.effort, "medium");
+		assert.deepEqual(body.messages.flatMap((message: any) => message.output_config?.effort ?? []), ["max", "medium"]);
+		assert.deepEqual(body.thinking.block_binding, { prefix_mismatch_behavior: "drop_block" });
+		assert.deepEqual(seen, ["medium"], "调用方的 onPayload 看到改过的请求体");
+	});
+
+	it("自带目录没有收录、也没有 xhigh 和 max 的 Claude 仍发送思考预算", async () => {
+		service.answer = (_request, response) => {
+			sse(response, ANTHROPIC_ANSWER);
+			return true;
+		};
+		await ask(definition({ id: "claude-old", ownedBy: "anthropic", reasoningLevels: ["low", "medium", "high"] }), { reasoning: "high" });
+		assert.equal(only().json.thinking.type, "enabled");
+	});
+
+	it("不能调节思考的 Claude 不发送思考参数", async () => {
+		service.answer = (_request, response) => {
+			sse(response, ANTHROPIC_ANSWER);
+			return true;
+		};
+		for (const id of ["claude-opus-5-5-high", "claude-opus-5-6-high"]) await ask(definition({ id, ownedBy: "anthropic", reasoningLevels: [] }));
+		for (const { body } of service.requests) {
+			const { thinking, output_config: output } = JSON.parse(body) as Record<string, unknown>;
+			assert.deepEqual([thinking, output], [undefined, undefined]);
+		}
+	});
+});

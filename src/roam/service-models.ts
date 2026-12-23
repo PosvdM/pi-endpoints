@@ -61,9 +61,24 @@ export function infoOf(model: ResolvedModel): ModelInfo {
  */
 const ANTHROPIC_PROMPT_CACHE = { short: 300, long: 3600 } as const;
 
+/** 走 Anthropic 协议的 Claude。 */
+function isNativeClaude(model: ResolvedModel): boolean {
+	return model.api.value === "anthropic-messages" && vendorOf(model.id, model.ownedBy) === "anthropic";
+}
+
+/**
+ * 自带目录没有收录的 Claude 抄不到 `forceAdaptiveThinking`，pi-ai 会改发思考预算，`xhigh` 和 `max` 的预算与 `high` 相同。
+ * 有这两档的 Claude 都支持 adaptive thinking，所以据此补上，让 pi-ai 发送 effort。
+ */
+function needsAdaptiveThinking(model: ResolvedModel): boolean {
+	if (!isNativeClaude(model) || findBuiltinIn("anthropic", model.id) !== undefined) return false;
+	const levels = supportedLevels(model.reasoning.value, model.thinkingLevelMap.value);
+	return levels.includes("xhigh") || levels.includes("max");
+}
+
 /** 提示词缓存的时长。Roam 据此显示缓存设置和保温，没有时两者都不起作用。只有走 Anthropic 协议的 Claude 有公开的时长。 */
 function promptCacheOf(model: ResolvedModel): Model<string>["promptCache"] {
-	if (model.api.value !== "anthropic-messages" || vendorOf(model.id, model.ownedBy) !== "anthropic") return undefined;
+	if (!isNativeClaude(model)) return undefined;
 	return findBuiltinIn("anthropic", model.id)?.promptCache ?? ANTHROPIC_PROMPT_CACHE;
 }
 
@@ -72,8 +87,10 @@ function promptCacheOf(model: ResolvedModel): Model<string>["promptCache"] {
  * 所以更换地址后，旧定义也不会把新密钥发到旧地址。
  */
 export function definitionOf(model: ResolvedModel, address: string): JsonValue {
+	const provided = toProviderModel(model);
+	const compat = needsAdaptiveThinking(model) ? { ...provided.compat, forceAdaptiveThinking: true } : provided.compat;
 	const definition: ServiceModel = {
-		...(toProviderModel(model) as Omit<Model<string>, "provider" | "baseUrl">),
+		...({ ...provided, compat } as Omit<Model<string>, "provider" | "baseUrl">),
 		provider: PROVIDER_TYPE,
 		baseUrl: address,
 		promptCache: promptCacheOf(model),
