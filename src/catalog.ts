@@ -20,6 +20,24 @@ export interface Catalog {
 	/** 读取目录时用的服务根地址。旧版本写的缓存没有这一项，表示来源未知。 */
 	baseUrl?: string;
 	models: CatalogModel[];
+	/** 同一地址以前的目录里有、这份里没有的模型，只用来查旧版原来的上下文窗口。由 `keepVanished()` 写入 pi 的目录缓存。 */
+	vanished?: CatalogModel[];
+}
+
+/** 把 `previous` 里已经消失的模型记进新目录的 `vanished`。来源地址不同时不记，重新出现的去掉。 */
+export function keepVanished(previous: Catalog | undefined, next: Catalog): Catalog {
+	if (!previous?.baseUrl || previous.baseUrl !== next.baseUrl) return next;
+	const known = new Set(next.models.map((model) => model.id));
+	const vanished: CatalogModel[] = [];
+	// 缓存文件可能被手工改坏，不是数组的按没有处理。
+	for (const list of [previous.models, previous.vanished]) {
+		for (const model of Array.isArray(list) ? list : []) {
+			if (known.has(model.id)) continue;
+			known.add(model.id);
+			vanished.push(model);
+		}
+	}
+	return vanished.length ? { ...next, vanished } : next;
 }
 
 type Json = Record<string, unknown>;

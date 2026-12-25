@@ -601,6 +601,8 @@ describe("每系最新", () => {
 					compaction: compaction({ "cpa/m-1": entry, "cpa/m-2": entry }),
 				});
 				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位、压缩阈值$/)]);
+				// 运行中的会话要先重新读 pi 设置，切换模型时才用得上。
+				expect(notes[0]).toContain(refresh === "page" ? "。当前会话请先用 /reload，再用 /model 切换。" : "当前 pi 用 /reload");
 			});
 
 			it("新版已有的不覆盖，两项分别判断", async () => {
@@ -619,12 +621,58 @@ describe("每系最新", () => {
 				expect(notes).toEqual([expect.stringContaining("m-2 没有沿用压缩阈值：上下文窗口和旧版不同")]);
 			});
 
-			it("查不到旧版的窗口时不沿用压缩阈值", async () => {
-				const settings = { compaction: compaction({ "cpa/m-1": { reserveTokens: 1 } }) };
+			it("新版已有的思考档位不覆盖", async () => {
+				const settings = { modelThinkingLevels: { "cpa/m-1": "high", "cpa/m-2": "low" } };
 				writeFileSync(settingsFile(), JSON.stringify(settings));
-				const { endpoints } = await setup(["m-1"], ["m-2"]);
-				await endpoints.applyLatestOnce("cpa");
+				const notes = await upgrade(["m-2"], {});
 				expect(readSettings()).toEqual(settings);
+				expect(notes).toEqual(["cpa：m-1 → m-2。当前会话请用 /model 切换"]);
+			});
+
+			it("目录里没有旧版的记录时不沿用压缩阈值，不拿 models.dev 的窗口代替", async () => {
+				const providers = { openai: { "dev-chat-1": { type: "chat", limit: { context: 9000, output: 900 } } } };
+				writeFileSync(join(temp.dir, "endpoints-modelsdev.json"), JSON.stringify({ version: 1, fetchedAt: Date.now(), checkedAt: Date.now(), providers }));
+				const settings = { compaction: compaction({ "cpa/dev-chat-1": { reserveTokens: 1 } }) };
+				writeFileSync(settingsFile(), JSON.stringify(settings));
+				const { endpoints } = await setup(["dev-chat-1"], ["dev-chat-2"], { windows: { "dev-chat-2": 9000 } });
+				expect(await endpoints.applyLatestOnce("cpa")).toHaveLength(1);
+				expect(readSettings()).toEqual(settings);
+			});
+
+			it("别的实例先刷新了目录、旧版消失已久时，仍能查到旧版的窗口", async () => {
+				writeFileSync(settingsFile(), JSON.stringify({ compaction: compaction({ "cpa/m-1": { reserveTokens: 1 } }) }));
+				const { endpoints, catalogs } = await setup(["m-1"], ["m-1"], { windows: { "m-1": 1000, "m-2": 1000 } });
+				const other = new Endpoints(fakeRuntime().pi);
+				catalogs["cpa.test"].ids = ["m-2"];
+				await other.refresh("cpa");
+				await other.refresh("cpa");
+				expect(await endpoints.applyLatestOnce("cpa")).toEqual([{ from: "m-1", to: "m-2" }]);
+				expect(readSettings().compaction.modelOverrides["cpa/m-2"]).toEqual({ reserveTokens: 1 });
+			});
+
+			it("几个旧版换成同一个新版时，用第一个窗口相同的压缩阈值，不再说明窗口不同的", async () => {
+				const entries = { "cpa/m-1": { reserveTokens: 1 }, "cpa/m-2": { reserveTokens: 2 }, "cpa/m-3": { reserveTokens: 3 } };
+				writeFileSync(settingsFile(), JSON.stringify({ compaction: compaction(entries) }));
+				const windows = { "m-1": 500, "m-2": 1000, "m-3": 1000, "m-4": 1000 };
+				const { endpoints } = await setup(["m-1", "m-2", "m-3"], ["m-1", "m-2", "m-3", "m-4"], { windows });
+				const notes: string[] = [];
+				endpoints.notify = (message) => notes.push(message) > 0;
+				await endpoints.applyLatestOnce("cpa");
+				expect(readSettings().compaction.modelOverrides["cpa/m-4"]).toEqual({ reserveTokens: 2 });
+				expect(notes).toEqual([expect.stringMatching(/。m-4 已沿用旧版的压缩阈值$/)]);
+			});
+
+			it("保存思考档位后再打开 settings.json 失败时，提示和实际一致", async () => {
+				writeFileSync(settingsFile(), JSON.stringify({ modelThinkingLevels: { "cpa/m-1": "high" }, compaction: compaction({ "cpa/m-1": { reserveTokens: 1 } }) }));
+				const create = SettingsManager.create.bind(SettingsManager);
+				let opened = 0;
+				vi.spyOn(SettingsManager, "create").mockImplementation((...args) => {
+					if (++opened > 1) throw new Error("ELOCKED");
+					return create(...args);
+				});
+				const notes = await upgrade(["m-2"], { "m-1": 1000, "m-2": 1000 });
+				expect(readSettings().modelThinkingLevels).toEqual({ "cpa/m-1": "high", "cpa/m-2": "high" });
+				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位。没能确认 m-2 的压缩阈值已写入/)]);
 			});
 
 			it("沿用手动填写的上下文后窗口相同，压缩阈值也沿用", async () => {
@@ -651,7 +699,7 @@ describe("每系最新", () => {
 					modelThinkingLevels: { "cpa/m-1": "high", "cpa/m-2": "high" },
 					compaction: compaction(entries),
 				});
-				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位。m-2 的压缩阈值没能写入 pi 的 settings\.json，请手动设置$/)]);
+				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位。没能确认 m-2 的压缩阈值已写入 pi 的 settings\.json，请检查$/)]);
 			});
 
 			it("这两项格式不对时不动，照样换默认模型", async () => {

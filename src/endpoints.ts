@@ -3,7 +3,7 @@ import { streamSimpleAnthropic } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { withBetas } from "./betas.ts";
 import { builtinProviderIds } from "./builtin.ts";
-import { type Catalog, describeError, fetchCatalog } from "./catalog.ts";
+import { type Catalog, describeError, fetchCatalog, keepVanished } from "./catalog.ts";
 import {
 	dict,
 	type EndpointsConfig,
@@ -88,8 +88,6 @@ export class Endpoints {
 	loadError?: string;
 	private auth: AuthFile = dict({});
 	private cache: CacheFile = dict({});
-	/** 本进程刷新目录时发现已经消失的模型，用来查旧版原来的上下文窗口。 */
-	private readonly vanished = new Map<string, Catalog>();
 	/** 最近一次刷新目录失败的原因。配置的问题不记在这里，由 `status()` 按当前配置检查。 */
 	private errors = new Map<string, string>();
 	private syncErrors = new Map<string, string>();
@@ -372,28 +370,12 @@ export class Endpoints {
 		if (!this.isCurrent(service)) return catalog;
 		withConfigLock(() => {
 			const cache = loadCache();
-			this.rememberVanished(name, cache[name], catalog);
-			cache[name] = catalog;
+			cache[name] = keepVanished(cache[name], catalog);
 			saveCache(cache);
 			this.cache = cache;
 		});
 		this.errors.delete(name);
 		return catalog;
-	}
-
-	/** 记下这次刷新后从目录里消失的模型。以前记下的只保留来源地址相同、仍不在目录里的。 */
-	private rememberVanished(name: string, previous: Catalog | undefined, next: Catalog): void {
-		const known = new Set(next.models.map((model) => model.id));
-		const models = [];
-		for (const catalog of [previous, this.vanished.get(name)]) {
-			if (!catalog?.baseUrl || catalog.baseUrl !== next.baseUrl) continue;
-			for (const model of catalog.models) {
-				if (known.has(model.id)) continue;
-				known.add(model.id);
-				models.push(model);
-			}
-		}
-		this.vanished.set(name, { ...next, models });
 	}
 
 	/**
@@ -442,18 +424,6 @@ export class Endpoints {
 		return latestFor(service, usable);
 	}
 
-	/** 把算出的替换写进快照里的服务配置，新版沿用旧版的手动设置。窗口在沿用之后比较，手动填写的上下文也算在内。 */
-	private applyPlan(service: ServiceConfig, catalog: Catalog | undefined, { enabled, replacements }: LatestResult): Migration {
-		service.enabled = enabled;
-		const carried = carryOverrides(service, replacements);
-		const catalogs = [catalog, latestCatalog(service, this.vanished.get(service.name))];
-		const sameWindow = replacements.filter(({ from, to }) => {
-			const before = contextWindowOf(service, from, catalogs);
-			return before !== undefined && before === contextWindowOf(service, to, catalogs);
-		});
-		return { replacements, carried, sameWindow: new Set(sameWindow.map(({ from }) => from)) };
-	}
-
 	/**
 	 * 在重新读取的文件快照上执行“每系最新”。有变化时返回改过启用列表的快照，没有变化或要推迟时返回 undefined。
 	 * 文件读不了时只记下原因，内存状态不变。调用方要持有锁，直到保存完。
@@ -469,7 +439,7 @@ export class Endpoints {
 		const service = files.config.services.find((item) => item.name === name);
 		const plan = service ? this.planLatest(service, files.cache[name]) : undefined;
 		if (!service || !plan) return undefined;
-		return { files, migration: this.applyPlan(service, files.cache[name], plan) };
+		return { files, migration: applyPlan(service, files.cache[name], plan) };
 	}
 
 	/**
@@ -517,7 +487,10 @@ export class Endpoints {
 			// 只跳过这一步。
 		}
 		const changes = describeReplacements(replacements);
-		const result = mode === "disk" ? `${name}：${changes} 已写入配置，新会话生效，当前 pi 用 /reload` : `${name}：${changes}。当前会话请用 /model 切换`;
+		// 运行中的会话用的是启动或 /reload 时读进内存的 pi 设置，切换模型前要先 /reload 才用得上刚写入的思考档位和压缩阈值。
+		const reload = settings && (settings.thinking.length > 0 || settings.compaction.length > 0);
+		const live = reload ? "当前会话请先用 /reload，再用 /model 切换" : "当前会话请用 /model 切换";
+		const result = mode === "disk" ? `${name}：${changes} 已写入配置，新会话生效，当前 pi 用 /reload` : `${name}：${changes}。${live}`;
 		const message = [result, ...describeCarried(carried, settings)].join("。");
 		// 用 warning：pi 的 info 提示会被紧接着的下一条 info 覆盖。
 		this.tryNotify(message, "warning");
@@ -751,7 +724,7 @@ export class Endpoints {
 			const plan = run ? this.planLatest(service, files.cache[name], true) : undefined;
 			// 没有可换的模型、也不改开关时不写文件。
 			if (on === undefined && !plan) return undefined;
-			const migration = plan && this.applyPlan(service, files.cache[name], plan);
+			const migration = plan && applyPlan(service, files.cache[name], plan);
 			saveConfig(files.config);
 			this.commit(files);
 			return { migration };
@@ -823,6 +796,17 @@ interface Migration {
 	sameWindow: ReadonlySet<string>;
 }
 
+/** 把算出的替换写进快照里的服务配置，新版沿用旧版的手动设置。窗口在沿用之后比较，手动填写的上下文也算在内。 */
+function applyPlan(service: ServiceConfig, catalog: Catalog | undefined, { enabled, replacements }: LatestResult): Migration {
+	service.enabled = enabled;
+	const carried = carryOverrides(service, replacements);
+	const sameWindow = replacements.filter(({ from, to }) => {
+		const before = contextWindowOf(service, from, catalog);
+		return before !== undefined && before === contextWindowOf(service, to, catalog);
+	});
+	return { replacements, carried, sameWindow: new Set(sameWindow.map(({ from }) => from)) };
+}
+
 /** 说明新版沿用了旧版的哪些设置，以及没能沿用的压缩阈值。沿用的项目相同的模型写在一句里。 */
 function describeCarried(overrides: readonly string[], settings: CarriedSettings | undefined): string[] {
 	const labels = new Map<string, string[]>();
@@ -836,7 +820,7 @@ function describeCarried(overrides: readonly string[], settings: CarriedSettings
 	}
 	const sentences = [...groups].map(([text, ids]) => `${ids.join("、")} 已沿用旧版的${text}`);
 	if (settings?.windowDiffers.length) sentences.push(`${settings.windowDiffers.join("、")} 没有沿用压缩阈值：上下文窗口和旧版不同或无法比较，请按需设置`);
-	if (settings?.compactionFailed.length) sentences.push(`${settings.compactionFailed.join("、")} 的压缩阈值没能写入 pi 的 settings.json，请手动设置`);
+	if (settings?.compactionFailed.length) sentences.push(`没能确认 ${settings.compactionFailed.join("、")} 的压缩阈值已写入 pi 的 settings.json，请检查`);
 	return sentences;
 }
 

@@ -89,7 +89,7 @@ export interface CarriedSettings {
 	compaction: string[];
 	/** 旧版有压缩阈值，但新旧版的上下文窗口不同或无法比较，没有沿用。 */
 	windowDiffers: string[];
-	/** 应当沿用压缩阈值，但没有写进去。 */
+	/** 应当沿用压缩阈值，但写入失败，或者写完后无法确认。 */
 	compactionFailed: string[];
 }
 
@@ -105,15 +105,15 @@ export function replaceModels(
 	replacements: ReadonlyMap<string, string>,
 	sameWindow: ReadonlySet<string> = new Set(),
 ): Promise<CarriedSettings> {
-	return serialized(async () => {
-		const thinking = await replaceModelsNow(provider, replacements);
-		return { thinking, ...(await carryCompaction(provider, replacements, sameWindow)) };
-	});
+	return serialized(() => replaceModelsNow(provider, replacements, sameWindow));
 }
 
-/** 换默认模型和 Ctrl+P 列表，沿用思考档位。返回沿用了思考档位的新 id。 */
-async function replaceModelsNow(provider: string, replacements: ReadonlyMap<string, string>): Promise<string[]> {
-	if (replacements.size === 0) return [];
+async function replaceModelsNow(
+	provider: string,
+	replacements: ReadonlyMap<string, string>,
+	sameWindow: ReadonlySet<string>,
+): Promise<CarriedSettings> {
+	if (replacements.size === 0) return { thinking: [], compaction: [], windowDiffers: [], compactionFailed: [] };
 	const settings = open();
 	let changed = false;
 	const defaultId = settings.getDefaultModel();
@@ -151,53 +151,54 @@ async function replaceModelsNow(provider: string, replacements: ReadonlyMap<stri
 		thinking.push(to);
 		changed = true;
 	}
+	const { entries, windowDiffers } = pickCompaction(settings, provider, replacements, sameWindow);
 	if (changed) await save(settings);
-	return thinking;
+	const compaction = await writeCompaction(provider, entries);
+	const compactionFailed = [...entries.keys()].filter((to) => !compaction.includes(to));
+	return { thinking, compaction, windowDiffers, compactionFailed };
 }
 
 const record = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : {});
 
 const compactionOverrides = (settings: SettingsManager) => record(record(settings.getGlobalSettings().compaction).modelOverrides);
 
-/**
- * 沿用压缩阈值。pi 没有写 `compaction.modelOverrides` 的公开方法，这里用 SettingsManager 的私有成员
- * `globalSettings`、`markModified()` 和 `save()`，做法和它的 `setCompactionEnabled()` 相同，照样加锁、只合并改动的字段。
- * 写完重新读文件核对。pi 改了这些成员或写入失败时放弃这一项，不影响已经保存的其他设置。
- * 出处：pi 1.3 和 1.11 的 `dist/core/settings-manager.js`。
- */
-async function carryCompaction(
-	provider: string,
-	replacements: ReadonlyMap<string, string>,
-	sameWindow: ReadonlySet<string>,
-): Promise<Omit<CarriedSettings, "thinking">> {
+/** 选出要沿用的压缩阈值，键是新 id；`windowDiffers` 是因为窗口不同或无法比较而不沿用的新 id。 */
+function pickCompaction(settings: SettingsManager, provider: string, replacements: ReadonlyMap<string, string>, sameWindow: ReadonlySet<string>) {
+	const current = compactionOverrides(settings);
 	const entries = new Map<string, Record<string, unknown>>();
 	const differs = new Set<string>();
-	const settings = replacements.size ? open() : undefined;
-	const current = settings ? compactionOverrides(settings) : {};
 	for (const [from, to] of replacements) {
 		const entry = current[`${provider}/${from}`];
 		if (!isRecord(entry) || current[`${provider}/${to}`] !== undefined || entries.has(to)) continue;
 		if (sameWindow.has(from)) entries.set(to, entry);
 		else differs.add(to);
 	}
-	const targets = [...entries.keys()];
-	const windowDiffers = [...differs].filter((to) => !entries.has(to));
-	if (!settings || targets.length === 0) return { compaction: [], windowDiffers, compactionFailed: [] };
+	return { entries, windowDiffers: [...differs].filter((to) => !entries.has(to)) };
+}
+
+/**
+ * 写入压缩阈值，返回确认写进文件的新 id。pi 没有写 `compaction.modelOverrides` 的公开方法，这里用 SettingsManager 的私有成员
+ * `globalSettings`、`markModified()` 和 `save()`，做法和它的 `setCompactionEnabled()` 相同，照样加锁、只合并改动的字段。
+ * 写完重新读文件核对。pi 改了这些成员、写入或核对失败时返回空数组，不抛错，不影响已经保存的其他设置。
+ * 出处：pi 1.3 和 1.11 的 `dist/core/settings-manager.js`。
+ */
+async function writeCompaction(provider: string, entries: ReadonlyMap<string, Record<string, unknown>>): Promise<string[]> {
+	if (entries.size === 0) return [];
 	try {
+		const settings = open();
 		const internals = settings as unknown as {
 			globalSettings: { compaction: { modelOverrides: Record<string, unknown> } };
 			markModified(field: string, nestedKey: string): void;
 			save(): void;
 		};
-		for (const [to, entry] of entries) internals.globalSettings.compaction.modelOverrides[`${provider}/${to}`] = structuredClone(entry);
+		for (const [to, entry] of entries) internals.globalSettings.compaction.modelOverrides[`${provider}/${to}`] ??= structuredClone(entry);
 		internals.markModified("compaction", "modelOverrides");
 		internals.save();
 		await save(settings);
 		const written = compactionOverrides(open());
-		const failed = targets.filter((to) => written[`${provider}/${to}`] === undefined);
-		return { compaction: targets.filter((to) => !failed.includes(to)), windowDiffers, compactionFailed: failed };
+		return [...entries.keys()].filter((to) => written[`${provider}/${to}`] !== undefined);
 	} catch {
-		return { compaction: [], windowDiffers, compactionFailed: targets };
+		return [];
 	}
 }
 

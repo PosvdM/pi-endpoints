@@ -40,14 +40,11 @@ export function carryOverrides(service: ServiceConfig, replacements: readonly Re
 }
 
 /**
- * 模型生效的上下文窗口。`catalogs` 按先后查找，第一个是当前目录，后面的用来找已经从当前目录里消失的旧版。
- * 哪份目录里都没有、pi 自带目录和 models.dev 也查不到时返回 undefined：默认值不代表它原来的窗口。
+ * 模型生效的上下文窗口，已经从目录里消失的旧版按 `Catalog.vanished` 查。两处都没有、也没有手动填写时返回 undefined：
+ * pi 自带目录和 models.dev 的值可能和服务端给过的不同，不能当作它原来的窗口。
  */
-export function contextWindowOf(service: ServiceConfig, id: string, catalogs: readonly (Catalog | undefined)[]): number | undefined {
-	for (const catalog of catalogs) {
-		const model = catalog?.models.find((item) => item.id === id);
-		if (model) return resolveModel(service, model, catalog).contextWindow.value;
-	}
-	const { value, source } = resolveModel(service, { id }, undefined).contextWindow;
-	return source === "default" ? undefined : value;
+export function contextWindowOf(service: ServiceConfig, id: string, catalog: Catalog | undefined): number | undefined {
+	const vanished = Array.isArray(catalog?.vanished) ? catalog.vanished : [];
+	const model = [...(catalog?.models ?? []), ...vanished].find((item) => item.id === id);
+	return model ? resolveModel(service, model, catalog).contextWindow.value : service.overrides[id]?.contextWindow;
 }
