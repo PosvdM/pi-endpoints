@@ -474,7 +474,7 @@ export class Endpoints {
 	}
 
 	/**
-	 * 换掉模型之后：替换 pi 设置里的旧模型，并在 pi 的界面上提示。settings.json 读写不了时跳过，启用列表已经保存。
+	 * 换掉模型之后：替换 pi 设置里的旧模型，并在 pi 的界面上提示。settings.json 读写不了时跳过并在提示里说明，启用列表已经保存。
 	 * `disk` 表示只改了文件，运行中的 pi 要 /reload；`live` 表示已经注册到当前 pi。
 	 */
 	private async afterMigration(name: string, { replacements, carried, sameWindow }: Migration, mode: "disk" | "live"): Promise<void> {
@@ -484,14 +484,15 @@ export class Endpoints {
 		try {
 			settings = await replaceModels(name, new Map(replacements.map(({ from, to }) => [from, to])), sameWindow);
 		} catch {
-			// 只跳过这一步。
+			// 只跳过这一步，在提示里说明。
 		}
 		const changes = describeReplacements(replacements);
 		// 运行中的会话用的是启动或 /reload 时读进内存的 pi 设置，切换模型前要先 /reload 才用得上刚写入的思考档位和压缩阈值。
 		const reload = settings && (settings.thinking.length > 0 || settings.compaction.length > 0);
 		const live = reload ? "当前会话请先用 /reload，再用 /model 切换" : "当前会话请用 /model 切换";
 		const result = mode === "disk" ? `${name}：${changes} 已写入配置，新会话生效，当前 pi 用 /reload` : `${name}：${changes}。${live}`;
-		const message = [result, ...describeCarried(carried, settings)].join("。");
+		const problem = settings ? [] : ["pi 的 settings.json 没能更新，请检查默认模型、Ctrl+P 列表、思考档位和压缩阈值"];
+		const message = [result, ...describeCarried(carried, settings), ...problem].join("。");
 		// 用 warning：pi 的 info 提示会被紧接着的下一条 info 覆盖。
 		this.tryNotify(message, "warning");
 	}

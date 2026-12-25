@@ -336,7 +336,7 @@ compat 只从原厂在 pi 自带目录里的同名条目抄，不从服务端目
 
 换掉模型时，新 id 沿用旧 id 的以下设置。每一项分别判断，新 id 已有的不覆盖，旧 id 的条目保留。几个旧 id 换成同一个新 id 时，用第一个有这项设置的（压缩阈值还要求窗口相同）。
 
-- **手动设置**：`Endpoints.applyPlan()` 把替换写进快照时调用 `carryOverrides()`，复制 `overrides`，`name` 除外。不看新版查没查到参数：手动填写的值通常是用户有意指定的，如把上下文改成 200000 来避免带上 1M 上下文的 beta。
+- **手动设置**：`src/endpoints.ts` 的 `applyPlan()` 把替换写进快照时调用 `carryOverrides()`，复制 `overrides`，`name` 除外。不看新版查没查到参数：手动填写的值通常是用户有意指定的，如把上下文改成 200000 来避免带上 1M 上下文的 beta。
 - **思考档位**：pi 设置里的 `modelThinkingLevels`，由 `replaceModels()` 用 `setModelThinkingLevel()` 写入。
 - **压缩阈值**：pi 设置里的 `compaction.modelOverrides`，由 `src/defaults.ts` 的 `writeCompaction()` 写入。`reserveTokens` 按窗口大小设定，窗口变小后照搬可能频繁触发压缩，所以只在新旧版的上下文窗口相同时沿用。
 
@@ -393,7 +393,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 - `defaultProvider` 等于这个服务、`defaultModel` 是被停用的旧 id 时，改成新 id。
 - `enabledModels` 是数组时，精确等于 `<服务名>/<旧 id>` 的项换成 `<服务名>/<新 id>`；新的已经在列表里时只删掉旧的。通配符和大小写不同的项不改，不是数组时不动。
 - 新 id 沿用旧 id 的思考档位和压缩阈值，见[沿用旧版的设置](#沿用旧版的设置)。
-- 没有变化时不写文件。`settings.json` 读不了或写不了时，`afterMigration()` 跳过这一步，启用列表的修改已经保存。
+- 没有变化时不写文件。`settings.json` 读不了或写不了时，`afterMigration()` 跳过这一步，并在提示里说明，启用列表的修改已经保存。
 - `SettingsManager` 打开时读一次文件、保存时写回改过的字段。两次修改同时进行时，后保存的会用自己读到的旧 `enabledModels` 覆盖前一次的修改，所以 `replaceModels()`、`writeDefaultModel()` 和 `clearDefaultModel()` 在 `serialized()` 的进程内队列里一个接一个执行。同一批刷新里两个服务同时迁移，两个旧项都会换掉。
 
 ### 已知限制

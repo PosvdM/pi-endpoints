@@ -709,9 +709,13 @@ describe("每系最新", () => {
 			});
 		});
 
-		it("settings.json 读不了时跳过，启用列表照样修改", async () => {
+		it("settings.json 读不了时跳过并在提示里说明，启用列表照样修改", async () => {
 			writeFileSync(settingsFile(), "{ broken");
-			await setup(["gpt-6.1-sol"], ["gpt-6.2-sol"], { on: true });
+			const { endpoints } = await setup(["gpt-6.1-sol"], ["gpt-6.2-sol"]);
+			const notes: string[] = [];
+			endpoints.notify = (message) => notes.push(message) > 0;
+			await endpoints.setLatestPerFamily("cpa", true);
+			expect(notes).toEqual([expect.stringContaining("。pi 的 settings.json 没能更新，请检查")]);
 			expect(readConfig().services[0].enabled).toEqual(["gpt-6.2-sol"]);
 			expect(readFileSync(settingsFile(), "utf8")).toBe("{ broken");
 		});
