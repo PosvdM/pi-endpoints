@@ -350,11 +350,6 @@ export function usesFallback(model: ResolvedModel): boolean {
 	return [model.contextWindow, model.maxTokens, model.input, model.reasoning, model.cost].some((value) => FALLBACK_SOURCES.has(value.source));
 }
 
-/** 上下文或最大输出没有查到，用的是默认值。管理页标为“缺参数”。 */
-export function lacksLimits(model: ResolvedModel): boolean {
-	return model.contextWindow.source === "default" || model.maxTokens.source === "default";
-}
-
 export function toProviderModel(model: ResolvedModel): ChatModelConfig {
 	return {
 		id: model.id,
