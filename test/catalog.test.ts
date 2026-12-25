@@ -1,5 +1,30 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchCatalog, mergeCatalogs, parseCodexModels, parseOpenAIModels } from "../src/catalog.ts";
+import { type Catalog, fetchCatalog, keepVanished, mergeCatalogs, parseCodexModels, parseOpenAIModels } from "../src/catalog.ts";
+
+describe("keepVanished", () => {
+	const catalog = (ids: string[], baseUrl?: string): Catalog => ({ fetchedAt: 1, codex: false, baseUrl, models: ids.map((id) => ({ id, contextWindow: 1000 })) });
+	const url = "https://a.test";
+
+	it("记下消失的模型，以前消失的继续保留，重新出现的去掉", () => {
+		const first = keepVanished(catalog(["a", "b"], url), catalog(["b", "c"], url));
+		expect(first).toEqual({ ...catalog(["b", "c"], url), vanished: [{ id: "a", contextWindow: 1000 }] });
+		const second = keepVanished(first, catalog(["c"], url));
+		expect(second.vanished?.map((model) => model.id)).toEqual(["b", "a"]);
+		expect(keepVanished(second, catalog(["a", "c"], url)).vanished?.map((model) => model.id)).toEqual(["b"]);
+	});
+
+	it("没有以前的目录、来源地址不同或未知、没有消失的模型时不写这个字段", () => {
+		const next = catalog(["b"], url);
+		for (const previous of [undefined, catalog(["a"], "https://b.test"), catalog(["a"]), catalog(["b"], url)]) {
+			expect(keepVanished(previous, next)).toEqual(next);
+		}
+	});
+
+	it("以前的缓存缺字段或类型不对时按没有处理", () => {
+		const broken = { baseUrl: url, vanished: "x" } as unknown as Catalog;
+		expect(keepVanished(broken, catalog(["b"], url))).toEqual(catalog(["b"], url));
+	});
+});
 
 describe("parseOpenAIModels", () => {
 	it("读普通 OpenAI 格式，只有 id 和 owned_by", () => {

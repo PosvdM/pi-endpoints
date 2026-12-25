@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionAPI, ProviderConfig } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ProviderConfig, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Endpoints } from "../src/endpoints.ts";
 import { loadModelsDev, MODELS_DEV_URL, setModelsDevForTest } from "../src/modelsdev.ts";
@@ -37,7 +37,7 @@ const settingsFile = () => join(temp.dir, "settings.json");
 const readConfig = () => JSON.parse(readFileSync(configFile(), "utf8"));
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 
-type Catalogs = Record<string, { ids: string[]; hidden?: string[]; gate?: Promise<void> }>;
+type Catalogs = Record<string, { ids: string[]; hidden?: string[]; windows?: Record<string, number>; gate?: Promise<void> }>;
 
 /** 按主机名返回目录，`gate` 没放行前挂起请求（会响应 abort）。models.dev 返回 `devModels`。 */
 function stubNetwork(catalogs: Catalogs) {
@@ -50,7 +50,7 @@ function stubNetwork(catalogs: Catalogs) {
 		const entry = catalogs[new URL(url).hostname];
 		if (!entry) return Promise.resolve(new Response("not found", { status: 404 }));
 		const body = url.includes("client_version")
-			? { models: entry.ids.map((slug) => ({ slug, visibility: entry.hidden?.includes(slug) ? "hide" : "list" })) }
+			? { models: entry.ids.map((slug) => ({ slug, visibility: entry.hidden?.includes(slug) ? "hide" : "list", context_window: entry.windows?.[slug] })) }
 			: { data: entry.ids.map((id) => ({ id, owned_by: "openai" })) };
 		return new Promise<Response>((resolve, reject) => {
 			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
@@ -112,8 +112,8 @@ function fakeRuntime() {
 }
 
 /** 建一个有密钥、已读过目录的服务 cpa。 */
-async function setup(enabled: string[], ids: string[], options: { on?: boolean; preset?: boolean; hidden?: string[] } = {}) {
-	const catalogs: Catalogs = { "cpa.test": { ids, hidden: options.hidden } };
+async function setup(enabled: string[], ids: string[], options: { on?: boolean; preset?: boolean; hidden?: string[]; windows?: Record<string, number> } = {}) {
+	const catalogs: Catalogs = { "cpa.test": { ids, hidden: options.hidden, windows: options.windows } };
 	stubNetwork(catalogs);
 	const runtime = fakeRuntime();
 	const endpoints = new Endpoints(runtime.pi);
@@ -212,7 +212,7 @@ describe("每系最新", () => {
 		expect(endpoints.apiKey("b")).toBe("k2");
 	});
 
-	it("新版缺参数时沿用旧版的手动设置，名称除外，并在提示里说明", async () => {
+	it("新版沿用旧版的手动设置，名称除外，并在提示里说明", async () => {
 		const { endpoints, providers, catalogs, refreshModels } = await setup(["gpt-6.1-sol", "m-1", "k-1"], ["gpt-6.1-sol", "m-1", "k-1"], { on: true });
 		const notes: string[] = [];
 		endpoints.notify = (message) => notes.push(message) > 0;
@@ -225,22 +225,32 @@ describe("每系最新", () => {
 		expect(enabled).toEqual(["gpt-6.2-sol", "m-2", "k-2"]);
 		expect(overrides).toEqual({ "gpt-6.1-sol": { name: "旧版", contextWindow: 1000, maxTokens: 100 }, "gpt-6.2-sol": { contextWindow: 1000, maxTokens: 100 }, "m-1": { name: "旧版" } });
 		expect(providers.get("cpa")?.models?.[0]).toMatchObject({ id: "gpt-6.2-sol", name: "gpt-6.2-sol", contextWindow: 1000, maxTokens: 100 });
-		expect(notes).toEqual([expect.stringContaining("。gpt-6.2-sol 缺参数，已沿用旧版的手动设置")]);
+		expect(notes).toEqual([expect.stringContaining("。gpt-6.2-sol 已沿用旧版的手动设置")]);
 
 		// pi 联网刷新时只写磁盘，同样沿用。
 		catalogs["cpa.test"].ids = ["gpt-6.3-sol", "m-2", "k-2"];
 		await refreshModels();
 		expect(readConfig().services[0].overrides["gpt-6.3-sol"]).toEqual({ contextWindow: 1000, maxTokens: 100 });
-		expect(notes.at(-1)).toContain("gpt-6.3-sol 缺参数");
+		expect(notes.at(-1)).toContain("gpt-6.3-sol 已沿用旧版的手动设置");
 	});
 
-	it("新版能查到参数时不沿用旧版的手动设置", async () => {
-		const providers = { openai: { "dev-chat-2": { type: "chat", limit: { context: 9000, output: 900 } } } };
-		writeFileSync(join(temp.dir, "endpoints-modelsdev.json"), JSON.stringify({ version: 1, fetchedAt: Date.now(), checkedAt: Date.now(), providers }));
-		const { endpoints } = await setup(["dev-chat-1"], ["dev-chat-1", "dev-chat-2"]);
-		endpoints.setOverride("cpa", "dev-chat-1", { contextWindow: 1000 });
-		expect(await endpoints.applyLatestOnce("cpa")).toEqual([{ from: "dev-chat-1", to: "dev-chat-2" }]);
-		expect(readConfig().services[0].overrides).toEqual({ "dev-chat-1": { contextWindow: 1000 } });
+	it("新版能查到参数时同样沿用旧版的手动设置", async () => {
+		const [from, to] = ["claude/claude-opus-5-5", "claude/claude-opus-5-6"];
+		const windows = { [from]: 1000000, [to]: 1000000 };
+		const { endpoints } = await setup([from], [from, to], { windows });
+		const override = { compat: { supportsMidConvoEffort: false } };
+		endpoints.setOverride("cpa", from, override);
+		expect(await endpoints.applyLatestOnce("cpa")).toEqual([{ from, to }]);
+		expect(readConfig().services[0].overrides).toEqual({ [from]: override, [to]: override });
+		expect(endpoints.models("cpa").find((model) => model.id === to)?.contextWindow).toEqual({ value: 1000000, source: "server" });
+	});
+
+	it("几个旧版换成同一个新版时，沿用第一个有手动设置的", async () => {
+		const { endpoints } = await setup(["m-1", "m-2", "m-3"], ["m-1", "m-2", "m-3", "m-4"]);
+		endpoints.setOverride("cpa", "m-2", { maxTokens: 200 });
+		endpoints.setOverride("cpa", "m-3", { maxTokens: 300 });
+		await endpoints.applyLatestOnce("cpa");
+		expect(readConfig().services[0].overrides["m-4"]).toEqual({ maxTokens: 200 });
 	});
 
 	it("打开开关时保存失败：内存里的开关和启用列表不变，不注册", async () => {
@@ -567,9 +577,145 @@ describe("每系最新", () => {
 			expect(readSettings()).toEqual({ defaultProvider: "cpa", defaultModel: "gpt-6.2-sol", enabledModels: "cpa/gpt-6.1-sol" });
 		});
 
-		it("settings.json 读不了时跳过，启用列表照样修改", async () => {
+		describe("沿用思考档位和压缩阈值", () => {
+			const compaction = (entries: Record<string, unknown>) => ({ enabled: true, modelOverrides: entries });
+			/** 目录里先只有 m-1，再换成 `next`，窗口按 `windows`。返回提示。 */
+			async function upgrade(next: string[], windows: Record<string, number>, refresh: "page" | "pi" = "page") {
+				const context = await setup(["m-1"], ["m-1"], { on: true, windows });
+				const notes: string[] = [];
+				context.endpoints.notify = (message) => notes.push(message) > 0;
+				context.catalogs["cpa.test"].ids = next;
+				if (refresh === "page") await context.endpoints.refreshForPage("cpa");
+				else await context.refreshModels();
+				expect(readConfig().services[0].enabled).toEqual(["m-2"]);
+				return notes;
+			}
+
+			it.each(["page", "pi"] as const)("窗口相同时都沿用，旧版已从目录里消失也能比较，旧版的条目和其他设置保留（%s）", async (refresh) => {
+				const entry = { reserveTokens: 650000, keepRecentTokens: 1000 };
+				writeFileSync(settingsFile(), JSON.stringify({ theme: "dark", modelThinkingLevels: { "cpa/m-1": "high", "x/m-1": "low" }, compaction: compaction({ "cpa/m-1": entry }) }));
+				const notes = await upgrade(["m-2"], { "m-1": 1000000, "m-2": 1000000 }, refresh);
+				expect(readSettings()).toEqual({
+					theme: "dark",
+					modelThinkingLevels: { "cpa/m-1": "high", "x/m-1": "low", "cpa/m-2": "high" },
+					compaction: compaction({ "cpa/m-1": entry, "cpa/m-2": entry }),
+				});
+				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位、压缩阈值$/)]);
+				// 运行中的会话要先重新读 pi 设置，切换模型时才用得上。
+				expect(notes[0]).toContain(refresh === "page" ? "。当前会话请先用 /reload，再用 /model 切换。" : "当前 pi 用 /reload");
+			});
+
+			it("新版已有的不覆盖，两项分别判断", async () => {
+				const entries = { "cpa/m-1": { reserveTokens: 1 }, "cpa/m-2": { reserveTokens: 2 } };
+				writeFileSync(settingsFile(), JSON.stringify({ modelThinkingLevels: { "cpa/m-1": "high" }, compaction: compaction(entries) }));
+				const notes = await upgrade(["m-2"], { "m-1": 1000, "m-2": 1000 });
+				expect(readSettings()).toEqual({ modelThinkingLevels: { "cpa/m-1": "high", "cpa/m-2": "high" }, compaction: compaction(entries) });
+				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位$/)]);
+			});
+
+			it("窗口不同时不沿用压缩阈值，并在提示里说明", async () => {
+				const settings = { compaction: compaction({ "cpa/m-1": { reserveTokens: 650000 } }) };
+				writeFileSync(settingsFile(), JSON.stringify(settings));
+				const notes = await upgrade(["m-1", "m-2"], { "m-1": 1000000, "m-2": 500000 });
+				expect(readSettings()).toEqual(settings);
+				expect(notes).toEqual([expect.stringContaining("m-2 没有沿用压缩阈值：上下文窗口和旧版不同")]);
+			});
+
+			it("新版已有的思考档位不覆盖", async () => {
+				const settings = { modelThinkingLevels: { "cpa/m-1": "high", "cpa/m-2": "low" } };
+				writeFileSync(settingsFile(), JSON.stringify(settings));
+				const notes = await upgrade(["m-2"], {});
+				expect(readSettings()).toEqual(settings);
+				expect(notes).toEqual(["cpa：m-1 → m-2。当前会话请用 /model 切换"]);
+			});
+
+			it("目录里没有旧版的记录时不沿用压缩阈值，不拿 models.dev 的窗口代替", async () => {
+				const providers = { openai: { "dev-chat-1": { type: "chat", limit: { context: 9000, output: 900 } } } };
+				writeFileSync(join(temp.dir, "endpoints-modelsdev.json"), JSON.stringify({ version: 1, fetchedAt: Date.now(), checkedAt: Date.now(), providers }));
+				const settings = { compaction: compaction({ "cpa/dev-chat-1": { reserveTokens: 1 } }) };
+				writeFileSync(settingsFile(), JSON.stringify(settings));
+				const { endpoints } = await setup(["dev-chat-1"], ["dev-chat-2"], { windows: { "dev-chat-2": 9000 } });
+				expect(await endpoints.applyLatestOnce("cpa")).toHaveLength(1);
+				expect(readSettings()).toEqual(settings);
+			});
+
+			it("别的实例先刷新了目录、旧版消失已久时，仍能查到旧版的窗口", async () => {
+				writeFileSync(settingsFile(), JSON.stringify({ compaction: compaction({ "cpa/m-1": { reserveTokens: 1 } }) }));
+				const { endpoints, catalogs } = await setup(["m-1"], ["m-1"], { windows: { "m-1": 1000, "m-2": 1000 } });
+				const other = new Endpoints(fakeRuntime().pi);
+				catalogs["cpa.test"].ids = ["m-2"];
+				await other.refresh("cpa");
+				await other.refresh("cpa");
+				expect(await endpoints.applyLatestOnce("cpa")).toEqual([{ from: "m-1", to: "m-2" }]);
+				expect(readSettings().compaction.modelOverrides["cpa/m-2"]).toEqual({ reserveTokens: 1 });
+			});
+
+			it("几个旧版换成同一个新版时，用第一个窗口相同的压缩阈值，不再说明窗口不同的", async () => {
+				const entries = { "cpa/m-1": { reserveTokens: 1 }, "cpa/m-2": { reserveTokens: 2 }, "cpa/m-3": { reserveTokens: 3 } };
+				writeFileSync(settingsFile(), JSON.stringify({ compaction: compaction(entries) }));
+				const windows = { "m-1": 500, "m-2": 1000, "m-3": 1000, "m-4": 1000 };
+				const { endpoints } = await setup(["m-1", "m-2", "m-3"], ["m-1", "m-2", "m-3", "m-4"], { windows });
+				const notes: string[] = [];
+				endpoints.notify = (message) => notes.push(message) > 0;
+				await endpoints.applyLatestOnce("cpa");
+				expect(readSettings().compaction.modelOverrides["cpa/m-4"]).toEqual({ reserveTokens: 2 });
+				expect(notes).toEqual([expect.stringMatching(/。m-4 已沿用旧版的压缩阈值$/)]);
+			});
+
+			it("保存思考档位后再打开 settings.json 失败时，提示和实际一致", async () => {
+				writeFileSync(settingsFile(), JSON.stringify({ modelThinkingLevels: { "cpa/m-1": "high" }, compaction: compaction({ "cpa/m-1": { reserveTokens: 1 } }) }));
+				const create = SettingsManager.create.bind(SettingsManager);
+				let opened = 0;
+				vi.spyOn(SettingsManager, "create").mockImplementation((...args) => {
+					if (++opened > 1) throw new Error("ELOCKED");
+					return create(...args);
+				});
+				const notes = await upgrade(["m-2"], { "m-1": 1000, "m-2": 1000 });
+				expect(readSettings().modelThinkingLevels).toEqual({ "cpa/m-1": "high", "cpa/m-2": "high" });
+				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位。没能确认 m-2 的压缩阈值已写入/)]);
+			});
+
+			it("沿用手动填写的上下文后窗口相同，压缩阈值也沿用", async () => {
+				writeFileSync(settingsFile(), JSON.stringify({ compaction: compaction({ "cpa/m-1": { reserveTokens: 1 } }) }));
+				const { endpoints } = await setup(["m-1"], ["m-1", "m-2"], { windows: { "m-1": 1000, "m-2": 2000 } });
+				endpoints.setOverride("cpa", "m-1", { contextWindow: 500 });
+				await endpoints.applyLatestOnce("cpa");
+				expect(readSettings().compaction.modelOverrides["cpa/m-2"]).toEqual({ reserveTokens: 1 });
+			});
+
+			it("pi 的内部方法用不了时只跳过压缩阈值，并在提示里说明", async () => {
+				const entries = { "cpa/m-1": { reserveTokens: 1 } };
+				writeFileSync(settingsFile(), JSON.stringify({ defaultProvider: "cpa", defaultModel: "m-1", modelThinkingLevels: { "cpa/m-1": "high" }, compaction: compaction(entries) }));
+				const prototype = SettingsManager.prototype as unknown as { markModified(field: string, nested?: string): void };
+				const original = prototype.markModified;
+				vi.spyOn(prototype, "markModified").mockImplementation(function (this: unknown, field, nested) {
+					// 模拟 pi 改了实现：不报错，但压缩设置没有写进文件。
+					if (field !== "compaction") original.call(this, field, nested);
+				});
+				const notes = await upgrade(["m-2"], { "m-1": 1000, "m-2": 1000 });
+				expect(readSettings()).toEqual({
+					defaultProvider: "cpa",
+					defaultModel: "m-2",
+					modelThinkingLevels: { "cpa/m-1": "high", "cpa/m-2": "high" },
+					compaction: compaction(entries),
+				});
+				expect(notes).toEqual([expect.stringMatching(/。m-2 已沿用旧版的思考档位。没能确认 m-2 的压缩阈值已写入 pi 的 settings\.json，请检查$/)]);
+			});
+
+			it("这两项格式不对时不动，照样换默认模型", async () => {
+				writeFileSync(settingsFile(), JSON.stringify({ defaultProvider: "cpa", defaultModel: "m-1", modelThinkingLevels: "high", compaction: { modelOverrides: [] } }));
+				await upgrade(["m-2"], {});
+				expect(readSettings()).toEqual({ defaultProvider: "cpa", defaultModel: "m-2", modelThinkingLevels: "high", compaction: { modelOverrides: [] } });
+			});
+		});
+
+		it("settings.json 读不了时跳过并在提示里说明，启用列表照样修改", async () => {
 			writeFileSync(settingsFile(), "{ broken");
-			await setup(["gpt-6.1-sol"], ["gpt-6.2-sol"], { on: true });
+			const { endpoints } = await setup(["gpt-6.1-sol"], ["gpt-6.2-sol"]);
+			const notes: string[] = [];
+			endpoints.notify = (message) => notes.push(message) > 0;
+			await endpoints.setLatestPerFamily("cpa", true);
+			expect(notes).toEqual([expect.stringContaining("。pi 的 settings.json 没能更新，请检查")]);
 			expect(readConfig().services[0].enabled).toEqual(["gpt-6.2-sol"]);
 			expect(readFileSync(settingsFile(), "utf8")).toBe("{ broken");
 		});

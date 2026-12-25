@@ -1,6 +1,6 @@
 import type { Catalog } from "./catalog.ts";
 import { type LatestResult, mayReplace, pickLatest, type Replacement } from "./family.ts";
-import { isChatModel, lacksLimits, resolveModel, serverHidden } from "./resolve.ts";
+import { isChatModel, resolveModel, serverHidden } from "./resolve.ts";
 import type { ServiceConfig } from "./service.ts";
 
 /**
@@ -24,19 +24,27 @@ export function mayHaveLatest(service: ServiceConfig, catalog: Catalog): boolean
 }
 
 /**
- * 换上的新版查不到上下文或最大输出、自己也没有手动设置时，把旧版的手动设置复制给它，名称除外。直接修改 `service.overrides`，
+ * 换上的新版自己没有手动设置时，把旧版的手动设置复制给它，名称除外。直接修改 `service.overrides`，
  * 返回沿用了旧版设置的新版 id。几个旧版换成同一个新版时，用第一个有手动设置的。
  */
-export function carryOverrides(service: ServiceConfig, catalog: Catalog, replacements: readonly Replacement[]): string[] {
+export function carryOverrides(service: ServiceConfig, replacements: readonly Replacement[]): string[] {
 	const carried: string[] = [];
 	for (const { from, to } of replacements) {
 		if (!service.overrides[from] || service.overrides[to]) continue;
-		const entry = catalog.models.find((model) => model.id === to);
-		if (!entry || !lacksLimits(resolveModel(service, entry, catalog))) continue;
 		const { name: _name, ...override } = structuredClone(service.overrides[from]);
 		if (Object.keys(override).length === 0) continue;
 		service.overrides[to] = override;
 		carried.push(to);
 	}
 	return carried;
+}
+
+/**
+ * 模型生效的上下文窗口，已经从目录里消失的旧版按 `Catalog.vanished` 查。两处都没有、也没有手动填写时返回 undefined：
+ * pi 自带目录和 models.dev 的值可能和服务端给过的不同，不能当作它原来的窗口。
+ */
+export function contextWindowOf(service: ServiceConfig, id: string, catalog: Catalog | undefined): number | undefined {
+	const vanished = Array.isArray(catalog?.vanished) ? catalog.vanished : [];
+	const model = [...(catalog?.models ?? []), ...vanished].find((item) => item.id === id);
+	return model ? resolveModel(service, model, catalog).contextWindow.value : service.overrides[id]?.contextWindow;
 }

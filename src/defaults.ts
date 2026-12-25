@@ -1,4 +1,5 @@
 import { getAgentDir, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "./service.ts";
 
 export interface DefaultModel {
 	provider: string;
@@ -80,17 +81,39 @@ async function clearDefaultModelNow(expected: DefaultModel): Promise<boolean> {
 	return true;
 }
 
+/** 新版从 pi 设置里沿用了旧版的哪些设置，都是新版 id。 */
+export interface CarriedSettings {
+	/** 沿用了思考档位（`modelThinkingLevels`）。 */
+	thinking: string[];
+	/** 沿用了压缩阈值（`compaction.modelOverrides`）。 */
+	compaction: string[];
+	/** 旧版有压缩阈值，但新旧版的上下文窗口不同或无法比较，没有沿用。 */
+	windowDiffers: string[];
+	/** 应当沿用压缩阈值，但写入失败，或者写完后无法确认。 */
+	compactionFailed: string[];
+}
+
 /**
  * 把 pi 设置里同一服务商的旧模型换成新模型，`replacements` 是旧 id 到新 id 的对应。
  * 默认模型是旧模型时改成新模型；Ctrl+P 轮换列表里精确等于 `<服务商>/<旧 id>` 的项换成新模型，
- * 新模型已经在列表里时只删掉旧的。列表不是数组时不动它。没有变化时不写文件。
+ * 新模型已经在列表里时只删掉旧的。列表不是数组时不动它。
+ * 新模型没有自己的思考档位、压缩阈值时，分别沿用旧模型的，旧模型的条目保留。压缩阈值按窗口大小设定，
+ * 只在旧 id 属于 `sameWindow`（新旧版的上下文窗口相同）时沿用。没有变化时不写文件。
  */
-export function replaceModels(provider: string, replacements: ReadonlyMap<string, string>): Promise<void> {
-	return serialized(() => replaceModelsNow(provider, replacements));
+export function replaceModels(
+	provider: string,
+	replacements: ReadonlyMap<string, string>,
+	sameWindow: ReadonlySet<string> = new Set(),
+): Promise<CarriedSettings> {
+	return serialized(() => replaceModelsNow(provider, replacements, sameWindow));
 }
 
-async function replaceModelsNow(provider: string, replacements: ReadonlyMap<string, string>): Promise<void> {
-	if (replacements.size === 0) return;
+async function replaceModelsNow(
+	provider: string,
+	replacements: ReadonlyMap<string, string>,
+	sameWindow: ReadonlySet<string>,
+): Promise<CarriedSettings> {
+	if (replacements.size === 0) return { thinking: [], compaction: [], windowDiffers: [], compactionFailed: [] };
 	const settings = open();
 	let changed = false;
 	const defaultId = settings.getDefaultModel();
@@ -118,7 +141,65 @@ async function replaceModelsNow(provider: string, replacements: ReadonlyMap<stri
 			changed = true;
 		}
 	}
+	const levels = { ...record(settings.getGlobalSettings().modelThinkingLevels) };
+	const thinking: string[] = [];
+	for (const [from, to] of replacements) {
+		const level = levels[`${provider}/${from}`];
+		if (typeof level !== "string" || levels[`${provider}/${to}`] !== undefined) continue;
+		settings.setModelThinkingLevel(provider, to, level as Parameters<SettingsManager["setModelThinkingLevel"]>[2]);
+		levels[`${provider}/${to}`] = level;
+		thinking.push(to);
+		changed = true;
+	}
+	const { entries, windowDiffers } = pickCompaction(settings, provider, replacements, sameWindow);
 	if (changed) await save(settings);
+	const compaction = await writeCompaction(provider, entries);
+	const compactionFailed = [...entries.keys()].filter((to) => !compaction.includes(to));
+	return { thinking, compaction, windowDiffers, compactionFailed };
+}
+
+const record = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : {});
+
+const compactionOverrides = (settings: SettingsManager) => record(record(settings.getGlobalSettings().compaction).modelOverrides);
+
+/** 选出要沿用的压缩阈值，键是新 id；`windowDiffers` 是因为窗口不同或无法比较而不沿用的新 id。 */
+function pickCompaction(settings: SettingsManager, provider: string, replacements: ReadonlyMap<string, string>, sameWindow: ReadonlySet<string>) {
+	const current = compactionOverrides(settings);
+	const entries = new Map<string, Record<string, unknown>>();
+	const differs = new Set<string>();
+	for (const [from, to] of replacements) {
+		const entry = current[`${provider}/${from}`];
+		if (!isRecord(entry) || current[`${provider}/${to}`] !== undefined || entries.has(to)) continue;
+		if (sameWindow.has(from)) entries.set(to, entry);
+		else differs.add(to);
+	}
+	return { entries, windowDiffers: [...differs].filter((to) => !entries.has(to)) };
+}
+
+/**
+ * 写入压缩阈值，返回确认写进文件的新 id。pi 没有写 `compaction.modelOverrides` 的公开方法，这里用 SettingsManager 的私有成员
+ * `globalSettings`、`markModified()` 和 `save()`，做法和它的 `setCompactionEnabled()` 相同，照样加锁、只合并改动的字段。
+ * 写完重新读文件核对。pi 改了这些成员、写入或核对失败时返回空数组，不抛错，不影响已经保存的其他设置。
+ * 出处：pi 1.3 和 1.11 的 `dist/core/settings-manager.js`。
+ */
+async function writeCompaction(provider: string, entries: ReadonlyMap<string, Record<string, unknown>>): Promise<string[]> {
+	if (entries.size === 0) return [];
+	try {
+		const settings = open();
+		const internals = settings as unknown as {
+			globalSettings: { compaction: { modelOverrides: Record<string, unknown> } };
+			markModified(field: string, nestedKey: string): void;
+			save(): void;
+		};
+		for (const [to, entry] of entries) internals.globalSettings.compaction.modelOverrides[`${provider}/${to}`] ??= structuredClone(entry);
+		internals.markModified("compaction", "modelOverrides");
+		internals.save();
+		await save(settings);
+		const written = compactionOverrides(open());
+		return [...entries.keys()].filter((to) => written[`${provider}/${to}`] !== undefined);
+	} catch {
+		return [];
+	}
 }
 
 async function save(settings: SettingsManager): Promise<void> {
