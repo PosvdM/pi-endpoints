@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { escapeConfigValue, normalizeRoot } from "../src/config.ts";
+import { escapeConfigValue, loadCache, normalizeRoot } from "../src/config.ts";
 import { Endpoints, validateName } from "../src/endpoints.ts";
 import { MODELS_DEV_URL, setModelsDevForTest } from "../src/modelsdev.ts";
 import { fakePi, useTempAgentDir } from "./helpers.ts";
@@ -346,6 +346,55 @@ describe("Endpoints 的校验和并发", () => {
 			expect(endpoints.apiKey("a")).toBeUndefined();
 			expect(endpoints.catalog("a")).toBeUndefined();
 			expect(read("endpoints-auth.json")).toEqual({});
+		});
+	});
+
+	describe("请求目录期间别的 pi 改了服务", () => {
+		const readCache = () => loadCache();
+
+		/** 两个实例共用一个服务 a，`first` 请求旧地址的目录，等 `change` 用另一个实例改完再返回。 */
+		async function refreshDuring(change: (other: Endpoints) => unknown) {
+			let respond = () => {};
+			const gate = new Promise<void>((resolve) => {
+				respond = resolve;
+			});
+			vi.stubGlobal("fetch", async (url: string) => {
+				const old = url.startsWith("https://a.test");
+				if (old) await gate;
+				return new Response(JSON.stringify({ data: [{ id: old ? "old" : "new" }] }));
+			});
+			const first = new Endpoints(fakePi().pi);
+			first.saveService({ name: "a", baseUrl: "https://a.test", enabled: ["old"], overrides: {} });
+			first.setKey("a", "k");
+			const other = new Endpoints(fakePi().pi);
+			const refreshing = first.refresh("a");
+			await change(other);
+			respond();
+			await refreshing;
+			return first;
+		}
+
+		it("改了地址：不覆盖新地址的目录；本进程仍用旧地址，内存里用刚取到的目录", async () => {
+			const first = await refreshDuring(async (other) => {
+				other.saveService({ name: "a", baseUrl: "https://b.test" } as never, "a");
+				await other.refresh("a");
+			});
+			expect(readCache().a).toMatchObject({ baseUrl: "https://b.test", models: [{ id: "new" }] });
+			expect(first.service("a")?.baseUrl).toBe("https://a.test");
+			expect(first.catalog("a")).toMatchObject({ baseUrl: "https://a.test", models: [{ id: "old" }] });
+		});
+
+		it("删除或改名：旧名下不写目录", async () => {
+			await refreshDuring((other) => other.removeService("a"));
+			expect(readCache()).not.toHaveProperty("a");
+			writeFileSync(join(temp.dir, "endpoints.json"), JSON.stringify({ services: [] }));
+			await refreshDuring((other) => other.saveService({ name: "c", baseUrl: "https://a.test" } as never, "a"));
+			expect(readCache()).not.toHaveProperty("a");
+		});
+
+		it("配置文件读不了时无法核对，照常写缓存", async () => {
+			await refreshDuring(() => writeFileSync(join(temp.dir, "endpoints.json"), "{ broken"));
+			expect(readCache().a).toMatchObject({ baseUrl: "https://a.test", models: [{ id: "old" }] });
 		});
 	});
 

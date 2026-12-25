@@ -369,9 +369,11 @@ export class Endpoints {
 		// 请求期间服务可能被删除、改名或换了地址，这时结果已经过期，不写缓存。
 		if (!this.isCurrent(service)) return catalog;
 		withConfigLock(() => {
-			const cache = loadCache();
+			// 别的 pi 在请求期间删除、改名或换了地址时，只更新内存：本进程的注册仍用旧地址，目录要和它一致。
+			const current = isCurrentOnDisk(service);
+			const cache = current ? loadCache() : dict({ ...this.cache });
 			cache[name] = keepVanished(cache[name], catalog);
-			saveCache(cache);
+			if (current) saveCache(cache);
 			this.cache = cache;
 		});
 		this.errors.delete(name);
@@ -834,6 +836,17 @@ interface Files {
 /** 读配置、密钥和目录缓存三个文件，不改内存状态。配置或密钥文件损坏时抛出错误。 */
 function readFiles(): Files {
 	return { config: loadConfig(), auth: loadAuth(), cache: loadCache() };
+}
+
+/** 文件里的配置是否仍有这个服务、地址没变。配置文件读不了时无法核对，按没变处理。 */
+function isCurrentOnDisk({ name, baseUrl }: ServiceConfig): boolean {
+	let config: EndpointsConfig;
+	try {
+		config = loadConfig();
+	} catch {
+		return true;
+	}
+	return config.services.find((service) => service.name === name)?.baseUrl === baseUrl;
 }
 
 /** 设置或删除（`value` 为 undefined）一项，返回内容有没有变化。 */
