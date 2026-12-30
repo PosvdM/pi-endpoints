@@ -34,10 +34,11 @@ import { CheckSchedule, ModelRows, modelRows } from "@earendil-works/pi-roam/v1/
 import { Secrets, valueUnavailable, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
 import { type Catalog, fetchCatalog } from "../catalog.ts";
 import type { LatestResult } from "../family.ts";
+import { imageModel } from "../images.ts";
 import { latestFor, mayHaveLatest } from "../latest.ts";
 import { RETRY_AFTER_MS } from "../modelsdev.ts";
 import { type ResolvedModel, usesFallback } from "../resolve.ts";
-import { CatalogRow, type RefreshProblem, Replacement, ServiceAddress, ServiceId, ServiceKind, ServiceSettings } from "./contract.ts";
+import { CatalogRow, ImageModelChange, PROVIDER_TYPE, type RefreshProblem, Replacement, ServiceAddress, ServiceId, ServiceKind, ServiceSettings } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { ModelData, type ModelsDevState } from "./model-data.ts";
 import { endpointsPlugin } from "./plugin.ts";
@@ -74,6 +75,13 @@ export const SettingsValue = endpointsPlugin.thingValue(ServiceKind, "settings",
 	empty: { address: "", token: "", enabled: [], latestPerFamily: false, switched: null },
 });
 
+/** 图像模型由用户单独维护，不随服务目录刷新。没有设置的服务按空列表处理。 */
+export const ImageModelsValue = endpointsPlugin.thingValue(ServiceKind, "image-models", {
+	version: 1,
+	schema: arr(str()),
+	empty: [],
+});
+
 /** 字段和 `catalog.ts` 的 `Catalog` 相同，`baseUrl` 必有。 */
 const StoredCatalog = obj({
 	fetchedAt: num(),
@@ -102,7 +110,7 @@ export const CatalogValue = endpointsPlugin.thingValue(ServiceKind, "catalog", {
 
 /** 只给本插件的服务端代码用，不检查调用者，权限由 `ServiceKind` 的 tick 决定。 */
 export const ServiceAccount = endpointsPlugin.local("account", {
-	version: 1,
+	version: 2,
 	params: { service: ServiceId },
 	members: {
 		/** 有密钥，并且没有发现它读不出来。 */
@@ -120,6 +128,7 @@ export const ServiceAccount = endpointsPlugin.local("account", {
 		/** 保存 `person` 填写的密钥。`address` 不传时换当前地址的密钥，否则同时换成这个地址。 */
 		signIn: method(obj({ person: PersonId, attempt: AttemptId, address: opt(ServiceAddress) })),
 		setEnabled: method(obj({ model: ModelId, enabled: bool() })),
+		setImageModel: method(ImageModelChange),
 		setLatestPerFamily: method(obj({ on: bool() })),
 		applyLatest: method(obj({})),
 	},
@@ -136,7 +145,7 @@ export function keyToStore(credential: unknown): { readonly key: string } {
 	return { key };
 }
 
-type Refusal = "noAttempt" | "keyEmpty" | "keyInvalid" | "changedMeanwhile" | "addressInvalid";
+type Refusal = "noAttempt" | "keyEmpty" | "keyInvalid" | "changedMeanwhile" | "addressInvalid" | "imageIdInvalid" | "chatIdInUse";
 
 /** 没有密钥，或者密钥库里的密钥丢失、损坏，需要用户重新填写。 */
 class KeyNeeded extends PluginError {
@@ -161,6 +170,13 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 		({ service }, self) => {
 			const stored = SettingsValue.at(self, service);
 			const saved = CatalogValue.at(self, service);
+			const images = ImageModelsValue.at(self, service);
+			// 同一个服务只按 ID 查模型定义。图像模型不出现在对话设置里，也不能让“每系最新”把它换上来。
+			const chatCatalog = self.derive([saved.value, images.value], ([catalog, ids]) => {
+				if (catalog === null || ids.length === 0) return catalog;
+				const reserved = new Set(ids);
+				return { ...catalog, models: catalog.models.filter(({ id }) => !reserved.has(id)) };
+			});
 			const data = self.get(ModelData, {});
 			const secrets = self.get(Secrets, {});
 			const problem = self.writable<RefreshProblem | null>(null);
@@ -170,13 +186,13 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 			/** 当前地址的目录。更换地址后，旧地址的目录不再使用。 */
 			const catalogOf = (settings: StoredSettings, catalog: Static<typeof StoredCatalog> | null): Catalog | undefined =>
 				catalog !== null && catalog.baseUrl === settings.address ? catalog : undefined;
-			const currentCatalog = () => catalogOf(stored.value.value, saved.value.value);
+			const currentCatalog = () => catalogOf(stored.value.value, chatCatalog.value);
 
 			// 几个成员和定时检查都从同一份结果算出，输入不变时只算一次。`changedAt` 变化说明 models.dev 数据变了。
 			const resolved = latestOnly((settings: StoredSettings, catalog: Static<typeof StoredCatalog> | null, _changedAt: number) =>
 				resolveModels(settings, catalogOf(settings, catalog)),
 			);
-			const sources = [stored.value, saved.value, data.changedAt] as const;
+			const sources = [stored.value, chatCatalog, data.changedAt] as const;
 
 			/** 可以做的“每系最新”替换，不看开关。没有 models.dev 数据时分不出哪些模型能对话，不换。 */
 			const planOf = latestOnly(
@@ -220,13 +236,13 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 				const needed =
 					settings.latestPerFamily ||
 					mayHaveLatest(serviceConfig(settings), catalog) ||
-					resolved(settings, saved.value.value, data.changedAt.value).some(usesFallback);
+					resolved(settings, chatCatalog.value, data.changedAt.value).some(usesFallback);
 				return needed ? modelsDevDueAt : Number.POSITIVE_INFINITY;
 			};
 			const switchDueAt = (): number => {
 				const settings = stored.value.value;
 				if (!settings.latestPerFamily) return Number.POSITIVE_INFINITY;
-				if (planOf(settings, saved.value.value, data.changedAt.value, data.modelsDev.value) === undefined) return Number.POSITIVE_INFINITY;
+				if (planOf(settings, chatCatalog.value, data.changedAt.value, data.modelsDev.value) === undefined) return Number.POSITIVE_INFINITY;
 				return Math.max(lastUseAt + QUIET_MS, switchRetryAt);
 			};
 			const plan = () => schedule.dueAt(Math.min(refreshDueAt(), modelsDevDue(), switchDueAt()));
@@ -307,22 +323,21 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 			};
 
 			// 手动刷新和定时刷新排队，一次一个。
-			let line: Promise<unknown> = Promise.resolve();
-			const refresh = (context: Ctx<PiRoamPrincipal>) => {
-				const next = line.then(() => refreshOnce(context));
-				line = next.catch(() => {});
-				return next.finally(plan);
-			};
+			const refreshQueue = inOrder();
+			const refresh = (context: Ctx<PiRoamPrincipal>) => refreshQueue(() => refreshOnce(context)).finally(plan);
+
+			// 启用对话模型、添加图像模型和自动换版分属两份存储。按顺序检查并写入，避免同时占用同一个 ID。
+			const changeModels = inOrder();
 
 			/** 执行“每系最新”。在事务里按当时的设置重新计算，`force` 为真时不看开关。 */
-			const switchModels = async (force: boolean, ctx: Ctx<PiRoamPrincipal>): Promise<void> => {
+			const switchModels = (force: boolean, ctx: Ctx<PiRoamPrincipal>) => changeModels(async () => {
 				await stored.update((current) => {
 					if (!force && !current.latestPerFamily) return current;
-					const result = planOf(current, saved.value.value, data.changedAt.value, data.modelsDev.value);
+					const result = planOf(current, chatCatalog.value, data.changedAt.value, data.modelsDev.value);
 					if (result === undefined) return current;
 					return { ...current, enabled: result.enabled, switched: { at: epochNow(), replacements: result.replacements } };
 				}, ctx);
-			};
+			});
 
 			/** 在后台更新 models.dev。连不上时要等 60 秒，不能让刷新目录等它。 */
 			const startModelsDev = (ctx: Ctx<PiRoamPrincipal>): void => {
@@ -369,7 +384,7 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 				route = next;
 				plan();
 			});
-			self.on(saved.value, async () => plan());
+			self.on(chatCatalog, async () => plan());
 			self.on(data.changedAt, async () => plan());
 			self.on(data.modelsDev, async () => plan());
 			self.onLive(async (ctx) => {
@@ -397,9 +412,9 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					self,
 					self.derive(sources, ([settings, catalog, changedAt]): ModelInfo[] => offered(resolved(settings, catalog, changedAt), settings.enabled).map(infoOf)),
 				),
-				// 从没读到过目录、也没有启用模型时，才算列不出模型；读到过就一直用上次的。
-				listed: self.derive([...sources, problem], ([settings, catalog, , failure]): ModelCatalog =>
-					failure !== null && settings.enabled.length === 0 && catalogOf(settings, catalog) === undefined
+				// 没有目录时仍能列出手动添加的图像模型和已启用的对话模型。
+				listed: self.derive([...sources, problem, images.value], ([settings, catalog, , failure, ids]): ModelCatalog =>
+					failure !== null && ids.length === 0 && settings.enabled.length === 0 && catalogOf(settings, catalog) === undefined
 						? { kind: "failed", message: failure.message, details: "" }
 						: LISTED,
 				),
@@ -408,7 +423,8 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					const current = catalogOf(settings, catalog);
 					return current === undefined ? NO_REFRESH : { kind: "refreshed", at: epochOf(Math.max(current.fetchedAt, changedAt)) };
 				}),
-				settings: self.derive([...sources, data.modelsDev, problem], ([settings, catalog, changedAt, modelsDev, failure]): ServiceSettings => ({
+				settings: self.derive([...sources, data.modelsDev, problem, images.value], ([settings, catalog, changedAt, modelsDev, failure, imageModels]): ServiceSettings => ({
+					imageModels,
 					address: settings.address,
 					latestPerFamily: settings.latestPerFamily,
 					pending: planOf(settings, catalog, changedAt, modelsDev)?.replacements ?? [],
@@ -422,7 +438,8 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 				}),
 				definition: async ({ model }) => {
 					const settings = stored.value.value;
-					const found = offered(resolved(settings, saved.value.value, data.changedAt.value), settings.enabled).find(({ id }) => id === model);
+					if (images.value.value.includes(model)) return { ...imageModel(model), provider: PROVIDER_TYPE, baseUrl: settings.address };
+					const found = offered(resolved(settings, chatCatalog.value, data.changedAt.value), settings.enabled).find(({ id }) => id === model);
 					return found === undefined ? null : definitionOf(found, settings.address);
 				},
 				authorize: async (_args, ctx) => {
@@ -461,10 +478,10 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					if (replaced === undefined) throw refused("changedMeanwhile");
 					return null;
 				},
-				setEnabled: async ({ model, enabled }, ctx) => {
+				setEnabled: ({ model, enabled }, ctx) => changeModels(async () => {
 					if (enabled) {
 						const settings = stored.value.value;
-						const found = resolved(settings, saved.value.value, data.changedAt.value).find(({ id }) => id === model);
+						const found = resolved(settings, chatCatalog.value, data.changedAt.value).find(({ id }) => id === model);
 						if (found === undefined) throw invalid("args", "pi-endpoints: no such model", { message: messages.message("notListed", model) });
 						if (rowOf(found, new Set()).notChat !== undefined) throw invalid("args", "pi-endpoints: not a chat model", { message: messages.message("cannotChat", model) });
 					}
@@ -476,7 +493,16 @@ export function serveServiceAccount(host: FacetHost<PiRoamPrincipal>): void {
 					}, ctx);
 					plan();
 					return null;
-				},
+				}),
+				setImageModel: ({ model, enabled }, ctx) => changeModels(async () => {
+					const id = model.trim();
+					if (!id || /[\x00-\x1f\x7f]/.test(id)) throw refused("imageIdInvalid");
+					if (enabled && stored.value.value.enabled.includes(id)) throw refused("chatIdInUse");
+					return images.update((ids) => {
+						if (!enabled) return ids.filter((current) => current !== id);
+						return ids.includes(id) ? ids : [...ids, id];
+					}, ctx);
+				}),
 				setLatestPerFamily: async ({ on }, ctx) => {
 					await stored.update((current) => ({ ...current, latestPerFamily: on }), ctx);
 					// 用户刚打开开关，不等空闲。还没有 models.dev 数据时，由定时检查下载，之后照常等待。
@@ -508,6 +534,16 @@ function storedKey(bytes: Uint8Array): string {
 	const key = typeof value === "object" && value !== null ? (value as { key?: unknown }).key : undefined;
 	if (typeof key !== "string") throw new SyntaxError("pi-endpoints: the stored API key is damaged");
 	return key;
+}
+
+/** 依次执行。失败只交给发起这次操作的人，不影响下一次。 */
+function inOrder() {
+	let line: Promise<unknown> = Promise.resolve();
+	return <T>(run: () => Promise<T>) => {
+		const next = line.then(run);
+		line = next.catch(() => {});
+		return next;
+	};
 }
 
 /** 记住最近一次的结果，参数不变时直接返回。 */

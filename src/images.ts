@@ -3,6 +3,19 @@ import type { AssistantImages, ImageApi, ImageModel, ImagesContext, ImagesOption
 /** 图像模型在 pi 里的协议名，服务商的 `images` 按它找到 `generateImages()`。 */
 export const IMAGE_API = "pi-endpoints-images";
 
+/** pi 和 Roam 共用的图像模型定义。两边分别补上请求地址和服务商信息。 */
+export function imageModel(id: string) {
+	return {
+		type: "image" as const,
+		id,
+		name: id,
+		api: IMAGE_API,
+		input: ["text", "image"] as ("text" | "image")[],
+		output: ["image"] as ("text" | "image")[],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+}
+
 /** `aspectRatio` 换算成的尺寸，GPT Image 支持这三种。 */
 const SIZES = [
 	{ size: "1024x1024", ratio: 1 },

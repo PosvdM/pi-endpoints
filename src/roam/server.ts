@@ -2,12 +2,13 @@
 
 import { type Caller, defineFacet, type JsonValue, type PersonId } from "@earendil-works/pi-roam/v1";
 import { flowOf } from "@earendil-works/pi-roam/v1/auth";
-import { DEFAULT_PROMPT_CACHE, type ModelProviderInfo, PromptCache } from "@earendil-works/pi-roam/v1/providers";
+import { DEFAULT_PROMPT_CACHE, type ModelId, type ModelProviderInfo, PromptCache } from "@earendil-works/pi-roam/v1/providers";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { type CredentialFlow, CredentialFlows, CredentialSignIns, saveSignInCredential } from "@earendil-works/pi-roam/v1/server/auth";
 import { ModelDefinitions, setPromptCache } from "@earendil-works/pi-roam/v1/server/providers";
+import { imageModel } from "../images.ts";
 import { parseRoot } from "../service.ts";
-import { CatalogValue, type KeyCredential, keyToStore, refused, ServiceAccount, serveServiceAccount, SettingsValue } from "./account.ts";
+import { CatalogValue, ImageModelsValue, type KeyCredential, keyToStore, refused, ServiceAccount, serveServiceAccount, SettingsValue } from "./account.ts";
 import { PROVIDER_NAME, PROVIDER_TYPE, type ServiceId, ServiceKind } from "./contract.ts";
 import { messages } from "./messages.ts";
 import { serveModelData } from "./model-data.ts";
@@ -52,7 +53,7 @@ export default defineFacet((host, self) => {
 	serveServiceAccount(host);
 	thingServer(host, ServiceKind, {
 		policy: { restrict: {} },
-		values: [SettingsValue, CatalogValue, PromptCacheValue],
+		values: [SettingsValue, CatalogValue, ImageModelsValue, PromptCacheValue],
 		implement: ({ thing, caller, self }) => {
 			const account = self.get(ServiceAccount, { service: thing });
 			const promptCache = PromptCacheValue.at(self, thing);
@@ -88,6 +89,7 @@ export default defineFacet((host, self) => {
 				setAddress: ({ address, attempt }, ctx) =>
 					account.signIn({ person: personOf(caller as Caller & { person?: PersonId }), attempt, address: rootOf(address) }, ctx),
 				setEnabled: (args, ctx) => account.setEnabled(args, ctx),
+				setImageModel: (args, ctx) => account.setImageModel(args, ctx),
 				setLatestPerFamily: (args, ctx) => account.setLatestPerFamily(args, ctx),
 				applyLatest: (ctx) => account.applyLatest({}, ctx),
 			};
@@ -107,6 +109,13 @@ export default defineFacet((host, self) => {
 	self.contribute(ModelDefinitions, [
 		{
 			kind: ServiceKind.name,
+			typed: async (provider, ctx) => {
+				const account = await ctx.get(ServiceAccount, { service: provider as string as ServiceId });
+				return account.settings.value.imageModels.map((id) => {
+					const { type, name, input, output } = imageModel(id);
+					return { model: id as ModelId, type, name, input, output };
+				});
+			},
 			definition: async (provider, model, ctx) => {
 				// Roam 只对这一种类的 thing 调用它。
 				const account = await ctx.get(ServiceAccount, { service: provider as string as ServiceId });

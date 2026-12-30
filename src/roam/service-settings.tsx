@@ -83,6 +83,7 @@ export function ServiceSettingsPart({ thing, held, readOnly }: ThingSettingsProp
 					<ModelList change={configure} rows={catalog} />
 				</>
 			)}
+			{settings === undefined ? null : <ImageModels change={configure} ids={settings.imageModels} key={thing} />}
 			<PromptCacheSettings promptCache={promptCache} provider={thing} set={manage?.setPromptCache} />
 			{settings === undefined ? null : <Connection address={settings.address} configure={configure} manage={manage} thing={thing} />}
 		</Stack>
@@ -132,6 +133,55 @@ function Latest({ settings, change }: { readonly settings: ServiceSettings; read
 			)}
 			{latestPerFamily && modelsDevFailed ? <RowNote data={{ "data-endpoints-models-dev": "failed" }}>{t("modelsDevFailed")}</RowNote> : null}
 			{switched === null ? null : <RowNote data={{ "data-endpoints-switched": "" }}>{t("switched", listed(switched.replacements), switched.at)}</RowNote>}
+			<ErrorLine text={action.error} />
+		</div>
+	);
+}
+
+function ImageModels({ ids, change }: { readonly ids: readonly string[]; readonly change: Configure | undefined }) {
+	const { t } = useMessages(messages);
+	const [typed, setTyped] = useState("");
+	const action = useAction(change);
+	const id = typed.trim();
+	const canAdd = id !== "" && !ids.includes(id) && !action.pending;
+	const add = () => {
+		if (change === undefined || !canAdd) return;
+		void action.run((ctx) => change.setImageModel({ model: id, enabled: true }, ctx)).then((result) => {
+			if (result.kind === "done") setTyped((now) => now === typed ? "" : now);
+		});
+	};
+	if (change === undefined && ids.length === 0) return null;
+	return (
+		<div data-endpoints-images="">
+			<RowHeading>{t("imageModels")}</RowHeading>
+			<RowList>
+				{ids.map((model) => (
+					<ValueRow
+						key={model}
+						label={model}
+						control={change === undefined ? undefined : (
+							<Button
+								aria-label={t("removeImageLabel", model)}
+								disabled={action.pending}
+								onClick={() => void action.run((ctx) => change.setImageModel({ model, enabled: false }, ctx))}
+							>
+								{t("removeImage")}
+							</Button>
+						)}
+					/>
+				))}
+				{change === undefined ? null : (
+					<InputRow
+						label={t("imageId")}
+						value={typed}
+						onChange={setTyped}
+						onSubmit={add}
+						placeholder="codex/gpt-image"
+						end={<Button disabled={!canAdd} onClick={add}>{t("addImage")}</Button>}
+					/>
+				)}
+			</RowList>
+			{change === undefined ? null : <RowNote>{t("imageHint")}</RowNote>}
 			<ErrorLine text={action.error} />
 		</div>
 	);

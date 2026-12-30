@@ -43,7 +43,7 @@ const ROWS = [
 /** 刷新失败时服务端抛出的错误。 */
 const refusal = (key: "changedMeanwhile" | "refreshNetwork") => new PluginError("posvdm.endpoints.refresh-failed", key, { message: messages.message(key) });
 
-const SETTINGS: ServiceSettings = { address: "https://example.com", latestPerFamily: false, pending: [], switched: null, modelsDevFailed: false, problem: null };
+const SETTINGS: ServiceSettings = { address: "https://example.com", imageModels: [], latestPerFamily: false, pending: [], switched: null, modelsDevFailed: false, problem: null };
 
 let page: PageStandIns | undefined;
 afterEach(async () => {
@@ -74,6 +74,12 @@ async function open(settings: ServiceSettings, ticks: ("read" | "manage" | "conf
 					setAddress: (args, ctx) => answer("setAddress", args, ctx),
 					setEnabled: async ({ model, enabled }) => {
 						catalog.set(catalog.value.map((each) => (each.model === model ? { ...each, enabled } : each)));
+						return null;
+					},
+					setImageModel: async ({ model, enabled }) => {
+						if (model === "busy") throw refusal("changedMeanwhile");
+						const ids = shown.value.imageModels;
+						shown.set({ ...shown.value, imageModels: enabled ? [...ids, model] : ids.filter((id) => id !== model) });
 						return null;
 					},
 					setLatestPerFamily: async ({ on }) => {
@@ -134,6 +140,27 @@ it("界面语言是中文时显示中文", async () => {
 	const { screen } = await open(SETTINGS, undefined, "zh-Hans");
 	await waitFor(() => assert.ok(screen.queryByText("每个系列只保留最新版") !== null));
 	assert.ok(screen.queryByText(/已启用 1 个，共 5 个/) !== null);
+	assert.deepEqual(page!.errors, []);
+});
+
+it("手动添加和删除图像模型，提交失败时保留输入", async () => {
+	const { user, screen } = await open(SETTINGS, undefined, "zh-Hans");
+	const field = await screen.findByPlaceholderText<HTMLInputElement>("codex/gpt-image");
+	const add = screen.getByRole<HTMLButtonElement>("button", { name: "添加" });
+	assert.ok(add.disabled);
+	await user.type(field, "busy{Enter}");
+	await screen.findByText(/地址或密钥刚刚被修改/);
+	assert.equal(field.value, "busy");
+	await user.clear(field);
+	await user.type(field, " codex/gpt-image ");
+	await user.click(add);
+	const remove = await screen.findByRole("button", { name: "删除 codex/gpt-image" });
+	await waitFor(() => assert.equal(field.value, ""));
+	await user.type(field, "codex/gpt-image");
+	assert.ok(add.disabled);
+	await user.click(remove);
+	await waitFor(() => assert.ok(!add.disabled));
+	assert.ok(screen.queryByText("codex/gpt-image") === null);
 	assert.deepEqual(page!.errors, []);
 });
 
@@ -217,6 +244,7 @@ it("没有配置权限时不显示地址、开关和未启用的模型", async (
 	const { screen } = await open(SETTINGS, ["read"]);
 	await waitFor(() => assert.ok(document.querySelector("[data-endpoints-settings]") !== null));
 	assert.ok(switchOf("gpt-6.1-sol") === null);
+	assert.ok(document.querySelector("[data-endpoints-images]") === null);
 	assert.ok(screen.queryByText("https://example.com") === null);
 	assert.deepEqual(page!.errors, []);
 });

@@ -72,7 +72,7 @@
 
 服务的 `images` 列出用户手动添加的图像模型 ID。Magpie 的 `/v1/models` 不列出图像模型，只在它的出图 MCP 的工具说明里列出，而且要先在 Magpie 设置里选好默认图像模型才有这个列表，所以不自动获取。图像模型不参与参数合并、“每系最新”和 pi 默认模型。
 
-`imageModels()` 把每个 ID 转成 pi 的图像模型配置：`type: "image"`、`name` 同 ID、`api: "pi-endpoints-images"`（`IMAGE_API`）、`baseUrl` 为服务根地址加 `/v1`、`input: ["text", "image"]`、`output: ["image"]`、价格全为 0。pi 组装模型时把模型的 `headers` 清空，请求时按模型类型和 ID 找到注册时的请求头，和解析出的密钥一起放进 `generateImages()` 的 `options.headers` 和 `options.apiKey`。服务的请求头同样会被 pi 当作 `$NAME` 和 `!命令` 解释，注册前用 `escapeConfigValue()` 转义。
+`imageModels()` 用 `images.ts` 的 `imageModel()` 把每个 ID 转成 pi 的图像模型配置：`type: "image"`、`name` 同 ID、`api: "pi-endpoints-images"`（`IMAGE_API`）、`baseUrl` 为服务根地址加 `/v1`、`input: ["text", "image"]`、`output: ["image"]`、价格全为 0。pi 组装模型时把模型的 `headers` 清空，请求时按模型类型和 ID 找到注册时的请求头，和解析出的密钥一起放进 `generateImages()` 的 `options.headers` 和 `options.apiKey`。服务的请求头同样会被 pi 当作 `$NAME` 和 `!命令` 解释，注册前用 `escapeConfigValue()` 转义。
 
 `generateImages()` 参照 Magpie 自带 pi 扩展的出图函数（yetone/magpie 的 `internal/agent/pi_extension.ts` 里的 `draw()`）：
 
@@ -616,7 +616,7 @@ pi 的 `refreshModels`（`allowNetwork` 为真）目录刷新成功后调用 `mi
 
 ### 共用代码
 
-Roam 插件直接使用 `catalog.ts`、`resolve.ts`、`family.ts`、`latest.ts`、`betas.ts`、`builtin.ts`、`modelsdev.ts`、`service.ts`，以及管理页 `util.js` 里的分组和排序。改这些文件时，两边的测试都要运行。它们不能在运行时导入 pi 的包，需要宿主数据的地方改为注入：
+Roam 插件直接使用 `catalog.ts`、`resolve.ts`、`family.ts`、`latest.ts`、`betas.ts`、`builtin.ts`、`modelsdev.ts`、`images.ts`、`service.ts`，以及管理页 `util.js` 里的分组和排序。改这些文件时，两边的测试都要运行。它们不能在运行时导入 pi 的包，需要宿主数据的地方改为注入：
 
 | 数据 | pi 扩展（`host-pi.ts`） | Roam 插件（`model-data.ts`） |
 |---|---|---|
@@ -627,13 +627,20 @@ Roam 插件同样使用 models.dev：new-api 类中转站的目录只有模型�
 
 ### 存储
 
-`ServiceKind` 有三个 thing value，随 thing 一起删除：
+`ServiceKind` 有四个 thing value，随 thing 一起删除：
 
 - `settings`：地址、密钥编号、启用的模型、“每系最新”开关和最近一次替换。
 - `catalog`：上次成功读取的目录，和 `catalog.ts` 的 `Catalog` 同结构。`baseUrl` 和当前地址不同时当作没有目录。Roam 的模型列表要求每个 id 只出现一次，而聚合多个渠道的中转站可能重复列出，所以保存前由 `uniqueModels()` 合并：保留第一条，缺的字段用后面的补。
+- `image-models`：手动添加的图像模型 ID，默认为空列表。独立于对话设置和目录，已有服务无需迁移。
 - `prompt-cache`：提示词缓存设置，见[提示词缓存](#提示词缓存)。
 
 密钥只存在 Roam 的 Secrets 里。地址和未启用的模型在 `settings`、`catalog` 两个成员里，只给有“配置”权限的人。接口规定的 `info` 对所有人可见，`refreshModels()` 抛出的文字对有“管理”权限的人可见，两者都用刷新失败的 `message`，所以 `message` 不能含地址。跳转的目标、服务端原文和网络错误放在 `details` 里，只出现在 `settings.problem`。服务名默认取地址的主机名，由新建的人决定是否保留。
+
+### Roam 的图像模型
+
+`ServiceAccount` 在 `chatCatalog` 里排除图像模型的 ID，原始目录不变。Roam 按服务和 ID 查定义，不区分类型，所以 `setImageModel()` 拒绝已启用的对话模型 ID。它与 `setEnabled()`、`switchModels()` 共用一条队列，防止同时把同一个 ID 写到两份设置里。删除图像模型后，目录里的同名模型重新参与对话模型的选择和自动换版。
+
+`server.ts` 在 `ModelDefinitions.typed` 里提供图像模型摘要，`definition` 按 ID 返回完整定义。Roam 在列出图像模型和每次出图时读取，不依赖对话列表和目录刷新时间。`service-provider.ts` 用授权时的根地址拼接 `/v1`，再调用[共用的出图函数](#图像模型)。请求同样限制在服务地址下，错误信息和返回的文字块都要去掉密钥。
 
 ### 地址和密钥
 
@@ -701,17 +708,17 @@ pi 扩展不做这些调整，需要时在管理页手动填写 compat：`{ "for
 
 ### 和 pi 扩展的差别
 
-没有手动参数、自定义请求头、密钥环境变量、图像模型、Persistent 模式和从 pi 导入配置。`resolveService()` 收到的 `overrides` 总是空的。
+没有手动参数、自定义请求头、密钥环境变量、Persistent 模式和从 pi 导入配置。`resolveService()` 收到的 `overrides` 总是空的。
 
 ### 类型检查和测试
 
 `npm run check` 对两部分分别运行 `tsc`：Roam 部分用 `tsconfig.roam.json`，继承 Roam 的编译选项。`npm run test:roam` 用 Roam 的测试工具和 `node:test` 运行 `test/roam/`，需要 Node.js 26.15.1 或更高版本：
 
-- `server.test.ts`：目录和重复的模型、启用和停用、刷新失败、定时检查、models.dev 下载、更换密钥和地址、密钥丢失和密钥库故障、“每系最新”、模型定义、权限，以及自带目录里参与查找的服务商名单。环境由 `service-world.ts` 搭建：真实的 things、登录和提供商插件，内存里的密钥库，`fake-service.ts` 的本地假服务。
+- `server.test.ts`：目录和重复的模型、启用和停用、刷新失败、定时检查、models.dev 下载、更换密钥和地址、密钥丢失和密钥库故障、“每系最新”、模型定义、会话的图像模型列表、同名冲突、权限，以及自带目录里参与查找的服务商名单。环境由 `service-world.ts` 搭建：真实的 things、登录和提供商插件，内存里的密钥库，`fake-service.ts` 的本地假服务。
 - `provider-kit.test.ts`：Roam 官方的 `modelProviderCases()`。
-- `service-provider.test.ts`：四个协议实际发出的请求、beta、Claude 的思考档位、缓存时长、跳转，以及错误信息和诊断信息里的密钥。
+- `service-provider.test.ts`：对话和出图请求、参考图和尺寸、beta、Claude 的思考档位、缓存时长、跳转，以及错误信息和诊断信息里的密钥。
 - `request-guard.test.ts`：地址规范化、请求范围和去掉密钥。
-- `service-settings.test.tsx`：设置页的列表、搜索、开关、缓存设置、提示和中文界面。
+- `service-settings.test.tsx`：设置页的列表、搜索、开关、图像模型的添加和删除、缓存设置、提示和中文界面。
 
 `test/roam/junctions.mjs` 在 Windows 上把目录符号链接换成目录联接，没有开启开发者模式时，Roam 的测试工具才能运行。`pi-roam plugin check` 也要建符号链接，可以同样加载它：
 

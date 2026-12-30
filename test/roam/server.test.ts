@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, it, type TestContext } from "node:test";
 import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
-import { BUILT_IN_PROVIDERS, type ModelId } from "@earendil-works/pi-roam/v1/providers";
+import { BUILT_IN_PROVIDERS, type ModelId, type ProviderId, SessionModels } from "@earendil-works/pi-roam/v1/providers";
 import { within } from "@earendil-works/pi-roam/v1/testing";
 import { usesBuiltinProvider } from "../../src/builtin.ts";
 import { type FakeService, fakeService, json } from "./fake-service.ts";
@@ -69,7 +69,7 @@ it("刷新失败时保留上次的目录，说明原因，返回的内容里去�
 	});
 });
 
-it("第一次就读不到目录时说明列不出模型，不含地址", async () => {
+it("第一次读不到目录时仍能添加图像模型，错误提示不含地址", async () => {
 	service.answer = (_request, response) => {
 		response.writeHead(200, { "content-type": "text/html" });
 		response.end("<html>login</html>");
@@ -81,6 +81,12 @@ it("第一次就读不到目录时说明列不出模型，不含地址", async (
 		assert.equal(info.catalog.kind === "failed" && info.catalog.message.key, "refreshFormat");
 		assert.ok(!JSON.stringify(info).includes(service.address));
 		assert.deepEqual(ref.modelsRefreshedAt.value, { kind: "never" });
+		await ref.setImageModel!({ model: "paint", enabled: true }, context);
+		await until(ref.info, (now) => now.catalog.kind === "listed", within("the image model", context));
+		assert.equal((await definition(made, "paint"))?.type, "image");
+		assert.equal(ref.settings!.value.problem?.message.key, "refreshFormat");
+		await ref.setImageModel!({ model: "paint", enabled: false }, context);
+		await until(ref.info, (now) => now.catalog.kind === "failed", within("the failure again", context));
 	});
 });
 
@@ -181,6 +187,78 @@ it("停用后不再提供，目录里没有的和不能对话的不能启用", a
 		await ref.setEnabled!({ model: id("claude-opus-5-5"), enabled: false }, context);
 		await until(ref.models, (now) => now.rows.length === 0, within("none offered", context));
 		assert.equal(await definition(made, "claude-opus-5-5"), null);
+	});
+});
+
+it("会话能单独列出和读取图像模型，刷新、重载后仍保留，删除后不能再取定义", async () => {
+	const made = await world.make({ address: service.address, key: KEY });
+	const provider = made as string as ProviderId;
+	const model = id("codex/gpt-image");
+	await world.use(made, async (ref) => {
+		assert.deepEqual(ref.settings!.value.imageModels, []);
+		for (const name of ["   ", "a\nb"]) {
+			await assert.rejects(ref.setImageModel!({ model: name, enabled: true }, context), (error) => messageKey(error) === "imageIdInvalid");
+		}
+		for (const name of [`  ${model}  `, "other/paint", model]) await ref.setImageModel!({ model: name, enabled: true }, context);
+		await ref.refreshModels!({}, context);
+	});
+	await world.k.reload();
+	await world.use(made, async (ref) => {
+		assert.deepEqual(ref.settings!.value.imageModels, [model, "other/paint"]);
+		assert.deepEqual(ref.models.value.rows, []);
+		await world.k.host.root(async (ctx) => {
+			const models = await ctx.get(SessionModels, { workspace: world.k.pi, agents: "new" });
+			await until(models.complete, Boolean, within("the session's models", ctx));
+			const [row] = await models.typed!({ type: "image" }, ctx);
+			assert.equal(row?.provider, provider);
+			assert.deepEqual(row.models, [model, "other/paint"].map((name) => ({ type: "image", model: name, name, input: ["text", "image"], output: ["image"] })));
+			assert.deepEqual(await models.typed!({ type: "classifier" }, ctx), []);
+			const found = await models.definition!({ provider, model }, ctx) as Record<string, unknown>;
+			assert.equal(found.type, "image");
+			assert.equal(found.id, model);
+			assert.equal(found.api, "pi-endpoints-images");
+			assert.equal(found.baseUrl, service.address);
+			assert.ok(!JSON.stringify(found).includes(KEY));
+			await ref.setImageModel!({ model, enabled: false }, ctx);
+			await assert.rejects(models.definition!({ provider, model }, ctx));
+			assert.deepEqual((await models.typed!({ type: "image" }, ctx))[0]?.models.map((m) => m.model), ["other/paint"]);
+		}, context);
+	});
+});
+
+it("图像 ID 不用于对话或自动换版，删除后恢复对话候选", async () => {
+	const made = await world.make({ address: service.address, key: KEY });
+	const old = id("gpt-6.1-sol");
+	const next = id("gpt-6.2-sol");
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 2, within("the catalog", context));
+		await ref.setEnabled!({ model: old, enabled: true }, context);
+		await assert.rejects(ref.setImageModel!({ model: old, enabled: true }, context), (error) => messageKey(error) === "chatIdInUse");
+		await ref.setImageModel!({ model: next, enabled: true }, context);
+		service.models.push({ id: next, owned_by: "openai" });
+		await ref.refreshModels!({}, context);
+		await ref.applyLatest!(context);
+		assert.deepEqual(ref.models.value.rows.map((row) => row.model), [old]);
+		assert.ok(!ref.catalog!.value.some((row) => row.model === next));
+		await assert.rejects(ref.setEnabled!({ model: next, enabled: true }, context));
+		assert.equal((await definition(made, next))?.type, "image");
+		await ref.setImageModel!({ model: next, enabled: false }, context);
+		await ref.applyLatest!(context);
+		await until(ref.models, (now) => now.rows[0]?.model === next, within("the switch", context));
+	});
+});
+
+it("同时添加同 ID 的对话模型和图像模型时只允许一种", async () => {
+	const made = await world.make({ address: service.address, key: KEY });
+	await world.use(made, async (ref) => {
+		await until(ref.catalog!, (now) => now.length === 2, within("the catalog", context));
+		const model = id("gpt-6.1-sol");
+		const results = await Promise.allSettled([
+			ref.setImageModel!({ model, enabled: true }, context),
+			ref.setEnabled!({ model, enabled: true }, context),
+		]);
+		assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1);
+		assert.equal(ref.settings!.value.imageModels.length + ref.models.value.rows.length, 1);
 	});
 });
 
@@ -315,6 +393,7 @@ it("没有配置权限的人看不到地址和未启用的模型", async () => {
 		assert.equal(ref.settings, undefined);
 		assert.equal(ref.catalog, undefined);
 		assert.equal(ref.setEnabled, undefined);
+		assert.equal(ref.setImageModel, undefined);
 		assert.equal(ref.authorize, undefined);
 	});
 });

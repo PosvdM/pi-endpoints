@@ -14,6 +14,7 @@ import {
 	type StreamOptions,
 } from "@earendil-works/pi-roam/v1/worker";
 import { withBetas } from "../betas.ts";
+import { generateImages, IMAGE_API } from "../images.ts";
 import { baseUrlFor } from "../service.ts";
 import { PROVIDER_NAME, PROVIDER_TYPE } from "./contract.ts";
 import { guardedFetch, OutsideAddress, redactKey } from "./request-guard.ts";
@@ -66,6 +67,20 @@ export function serviceProvider(fetch?: typeof globalThis.fetch): Provider {
 		name: PROVIDER_NAME,
 		auth: { apiKey: { name: "API key", resolve: async () => undefined } },
 		chatApis: Object.keys(FACTORIES),
+		imageApis: [IMAGE_API],
+		generateImages: async (model, context, options) => {
+			const root = model.baseUrl;
+			const sent = { ...model, baseUrl: baseUrlFor(root, model.api) };
+			const result = await generateImages(sent, context, {
+				...options,
+				fetch: answeringRedirects(guardedFetch(root, options?.fetch ?? fetch)),
+			});
+			const key = options?.apiKey ?? "";
+			if (result.errorMessage !== undefined) result.errorMessage = redactKey(result.errorMessage, key);
+			// 有些服务返回文字或图片链接，和错误消息一样会留在会话里。
+			for (const block of result.output) if (block.type === "text") block.text = redactKey(block.text, key);
+			return result;
+		},
 		// 模型和密钥都由 Roam 按会话给出。
 		getModels: () => [],
 		stream: (model, context, options) => send(model, options as StreamOptions | undefined, (streams, sent, sentOptions) => streams.stream(sent, context, sentOptions)),
