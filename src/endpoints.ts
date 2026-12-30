@@ -30,7 +30,7 @@ import { type CarriedSettings, replaceModels } from "./defaults.ts";
 import type { LatestResult, Replacement } from "./family.ts";
 // 注入 pi 自带的模型目录和 models.dev 文件的位置，要在读取它们之前执行。
 import "./host-pi.ts";
-import { generateImages, IMAGE_API } from "./images.ts";
+import { generateImages, IMAGE_API, imageModel } from "./images.ts";
 import { carryOverrides, contextWindowOf, latestFor, mayHaveLatest } from "./latest.ts";
 import { hasModelsDevData, loadModelsDev, updateModelsDev } from "./modelsdev.ts";
 import { hostSupportsNativePersistent, PERSISTENT_LEVEL, persistentEffortForModel, pickPersistentFallbackEffort } from "./persistent.ts";
@@ -1071,8 +1071,6 @@ function escapeHeaders(headers: Record<string, string> | undefined): Record<stri
 	return headers && Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, escapeConfigValue(value)]));
 }
 
-const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-
 /**
  * 服务里已添加的图像模型。pi 组装模型时把模型的 `headers` 清空，请求时再按类型和 id 找到这里的请求头，
  * 和密钥一起放进 `generateImages()` 的 `options`；请求头同样会被当作 $ENV 和 !命令 解释，所以也要转义。
@@ -1081,14 +1079,8 @@ function imageModels(service: ServiceConfig) {
 	// refreshModels 用内存里的配置生成列表，可能读到手工写坏、还没注销的配置，写坏时不发布图像模型。
 	if (imagesProblem(service.images)) return [];
 	return imageIds(service).map((id) => ({
-		type: "image" as const,
-		id,
-		name: id,
-		api: IMAGE_API,
+		...imageModel(id),
 		baseUrl: `${service.baseUrl}/v1`,
 		headers: escapeHeaders(service.headers),
-		input: ["text", "image"] as ("text" | "image")[],
-		output: ["image"] as ("text" | "image")[],
-		cost: { ...ZERO_COST },
 	}));
 }

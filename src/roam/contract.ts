@@ -46,9 +46,12 @@ export type CatalogRow = Static<typeof CatalogRow>;
 export const RefreshProblem = obj({ message: MessageSchema, details: str(), at: EpochMs });
 export type RefreshProblem = Static<typeof RefreshProblem>;
 
+export const ImageModelChange = obj({ model: str(), enabled: bool() });
+
 /** 有“配置”权限的人看到的设置。 */
 export const ServiceSettings = obj({
 	address: str(),
+	imageModels: arr(str()),
 	latestPerFamily: bool(),
 	/** 可以做的“每系最新”替换。开关打开时是等待执行的，关闭时只用于提示。 */
 	pending: arr(Replacement),
@@ -66,7 +69,7 @@ export type ServiceSettings = Static<typeof ServiceSettings>;
  */
 export const ServiceKind = endpointsPlugin.thing("service", {
 	implements: ModelProvider,
-	version: 1,
+	version: 2,
 	make: { atLeast: editor, for: "people" },
 	state: { settings: ServiceSettings, catalog: arr(CatalogRow) },
 	methods: {
@@ -78,6 +81,7 @@ export const ServiceKind = endpointsPlugin.thing("service", {
 		/** 同时更换地址和密钥，旧密钥删除。 */
 		setAddress: method(obj({ address: ServiceAddress, attempt: AttemptId })),
 		setEnabled: method(obj({ model: ModelId, enabled: bool() })),
+		setImageModel: method(ImageModelChange),
 		setLatestPerFamily: method(obj({ on: bool() })),
 		/** 立即执行 `settings.pending` 里的替换，不改开关。 */
 		applyLatest: method(),
@@ -86,7 +90,7 @@ export const ServiceKind = endpointsPlugin.thing("service", {
 		configure: {
 			label: messages.message("tickConfigure"),
 			for: "people",
-			gives: ["settings", "catalog", "startSignIn", "setAddress", "setEnabled", "setLatestPerFamily", "applyLatest"],
+			gives: ["settings", "catalog", "startSignIn", "setAddress", "setEnabled", "setImageModel", "setLatestPerFamily", "applyLatest"],
 		},
 	},
 	input: obj({ address: ServiceAddress, attempt: AttemptId, latestPerFamily: bool() }),

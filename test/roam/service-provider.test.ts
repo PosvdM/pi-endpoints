@@ -6,6 +6,7 @@ import type { Model } from "@earendil-works/pi-roam/v1";
 import { type AssistantMessage, createModels, type Tool } from "@earendil-works/pi-roam/v1/worker";
 import type { CatalogModel } from "../../src/catalog.ts";
 import { type BuiltinModel, setBuiltinCatalogSource } from "../../src/builtin.ts";
+import { imageModel } from "../../src/images.ts";
 import { resolveService } from "../../src/resolve.ts";
 import { definitionOf, serviceConfig, type ServiceModel } from "../../src/roam/service-models.ts";
 import { serviceProvider } from "../../src/roam/service-provider.ts";
@@ -76,6 +77,48 @@ const ANTHROPIC_ANSWER = [
 	{ event: "message_delta", data: { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } } },
 	{ event: "message_stop", data: { type: "message_stop" } },
 ];
+
+describe("图像生成", () => {
+	// 模型定义里的地址已经过期，必须用授权时和密钥一起返回的地址。
+	function render() {
+		const models = createModels();
+		const provider = serviceProvider();
+		const model = { ...imageModel("codex/gpt-image"), provider: provider.id, baseUrl: "http://127.0.0.1:1" };
+		models.setProvider({ ...provider, auth: { apiKey: { name: "API key", resolve: async () => ({ auth: { apiKey: KEY, baseUrl: service.address } }) } } });
+		return models.generateImages(model, { input: [{ type: "text", text: "a cat" }, { type: "image", mimeType: "image/png", data: "AQID" }] }, { aspectRatio: "3:2" });
+	}
+
+	it("用服务密钥发送提示词、参考图和尺寸，返回图片，文字中隐藏密钥", async () => {
+		service.answer = (_request, response) => {
+			json(response, 200, { text: `echo ${KEY}`, data: [{ b64_json: "AQID", mime_type: "image/webp" }] });
+			return true;
+		};
+		const result = await render();
+		assert.equal(result.stopReason, "stop", result.errorMessage ?? "");
+		const request = only();
+		assert.equal(request.path, "/v1/images/generations");
+		assert.equal(request.headers.authorization, `Bearer ${KEY}`);
+		assert.deepEqual(request.json, { model: "codex/gpt-image", prompt: "a cat", images: ["data:image/png;base64,AQID"], size: "1536x1024", response_format: "b64_json" });
+		assert.deepEqual(result.output, [{ type: "text", text: "echo [redacted]" }, { type: "image", data: "AQID", mimeType: "image/webp" }]);
+	});
+
+	it("拒绝重定向，错误中隐藏密钥", async () => {
+		service.answer = (_request, response) => {
+			json(response, 307, {}, { location: `${service.address}/redirected` });
+			return true;
+		};
+		assert.match((await render()).errorMessage ?? "", /redirect/);
+		assert.equal(service.requests.length, 1);
+		service.answer = (_request, response) => {
+			json(response, 401, { error: { message: `invalid key: ${KEY}` } });
+			return true;
+		};
+		const result = await render();
+		assert.equal(result.stopReason, "error");
+		assert.match(result.errorMessage ?? "", /401.*invalid key: \[redacted\]/);
+		assert.ok(!JSON.stringify(result).includes(KEY));
+	});
+});
 
 describe("每个协议的请求", () => {
 	it("openai-responses：地址加 /v1，思考档位照目录发送", async () => {
